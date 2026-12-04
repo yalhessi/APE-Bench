@@ -744,6 +744,6 @@ def test_close_default_pool_is_a_no_op_without_servers():
 def test_a_run_takes_its_backend_from_the_default_scaffolds_runtime():
     from types import SimpleNamespace
 
-    scaffold = {"name": "s", "scaffold_type": "ape_agent", "runtime": {"verifier_backend": "server"}}
-    assert runtime.verifier_backend(SimpleNamespace(scaffolds={"default": scaffold})) == "server"
-    assert runtime.verifier_backend(SimpleNamespace(scaffolds={"default": {**scaffold, "runtime": {}}})) == "cold"
+    scaffold = {"name": "s", "scaffold_type": "ape_agent", "runtime": {"verifier_backend": "cold"}}
+    assert runtime.verifier_backend(SimpleNamespace(scaffolds={"default": scaffold})) == "cold"
+    assert runtime.verifier_backend(SimpleNamespace(scaffolds={"default": {**scaffold, "runtime": {}}})) == "server"
