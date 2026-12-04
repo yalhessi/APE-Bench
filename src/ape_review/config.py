@@ -50,7 +50,7 @@ class RuntimeConfig(StrictModel):
 
     max_concurrency: int = Field(default=4, gt=0)
     retry_attempts: int = Field(default=1, ge=0)
-    verifier_backend: Literal["cold", "server"] = "cold"
+    verifier_backend: Literal["cold", "server"] = "server"
 
 
 class ScaffoldConfig(StrictModel):
