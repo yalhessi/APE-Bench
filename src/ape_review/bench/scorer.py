@@ -51,13 +51,18 @@ def author_facing_fix(finding: Finding) -> str:
     return text
 
 
+def _shown_count(review: Review, budget: int | None) -> int:
+    """The number of findings a judge sees at `budget`; refuses a non-positive int budget."""
+    if budget is not None and budget < 1:
+        raise ValueError(f"reading budget must be positive or None, got {budget}")
+    return len(review.findings) if budget is None else min(budget, len(review.findings))
+
+
 def slice_review_for_budget(review: Review, budget: int | None, *, include_message: bool = True) -> dict[str, Any]:
     """The author-facing prefix a judge reads at `budget` (None = every finding).
 
     Every finding has exactly the keys `index` and `AUTHOR_FACING`, whichever arm wrote it."""
-    if budget is not None and budget < 1:
-        raise ValueError(f"reading budget must be positive or None, got {budget}")
-    shown = review.findings if budget is None else review.findings[:budget]
+    shown = review.findings[:_shown_count(review, budget)]
     findings = [
         {"index": index, "target": finding.target.model_dump(mode="json", exclude_none=True),
          "claim": finding.claim, "suggested_fix": author_facing_fix(finding)}
@@ -172,6 +177,20 @@ def expected_reading_id(*, generation_id: str, gold: GoldReference, rubric: str,
     formula `score_packet_with_runner` stamps and a resumed `score_study` looks up."""
     return _reading_id(generation_id=generation_id, reference_sha256=reference_sha256(gold), rubric_id=rubric,
                        reading_budget=reading_budget, judge_identity={**judge_identity, "reader_index": reader_index})
+
+
+def packet_signature(reviews: Mapping[str, Review], reading_budget: int | None) -> tuple[tuple[str, str, int], ...]:
+    """The shape a packet would take at `reading_budget`: `(slot, generation_id, findings shown)`
+    for each slot.
+
+    Two budgets share a signature when every arm's slice is byte-for-byte identical, which
+    requires both the same generation (so the actual finding bytes match) and the same shown
+    count. Keying on `generation_id` is what keeps a two-model study from collapsing Model A's
+    and Model B's reviews of the same PR onto one judge call when their finding counts happen
+    to match.
+    """
+    return tuple((slot, review.generation_id, _shown_count(review, reading_budget))
+                 for slot, review in sorted(reviews.items()))
 
 
 # --- Packets -----------------------------------------------------------------------------------

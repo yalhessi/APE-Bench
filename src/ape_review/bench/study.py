@@ -25,6 +25,7 @@ from ape_review.bench.scorer import (
     ReadingResult,
     UnscoreableReview,
     expected_reading_id,
+    packet_signature,
     score_packet_with_runner,
     verify_scoreable_archive,
 )
@@ -335,6 +336,12 @@ async def score_study(
     Resumable: a packet whose every reading id (`expected_reading_id`) is in `existing_readings`
     is not judged again. A packet with only some cached (a new arm joined it) is judged whole, as
     the blinding needs, but keeps its cached readings and returns only the new ones beside them.
+    Deduplicated by slice: budgets that produce byte-for-byte identical slices for the same
+    `(case, rubric, reader)` share a single judge call; each budget still stamps its own reading
+    id and `reading_budget` on the returned reading. Resume dedup also crosses budgets: when
+    `existing_readings` already holds a complete reading set for one budget in a slice-equivalent
+    group (e.g. `@5` on disk, `uncapped` missing but produces the same slice), the missing budget
+    reuses the cached verdicts without calling the judge again.
     Each new reading goes to `on_reading` as its packet finishes; `on_progress(finished, total,
     cached)` follows every packet. A failed packet does not stop the others: once all finish, a
     `RuntimeError` names how many failed, after every success has been streamed.
@@ -355,6 +362,27 @@ async def score_study(
             for budget in reading_budgets for reader in range(num_readers)]
     gate = asyncio.Semaphore(max_concurrency)
     finished, cached = 0, 0
+    #: `(case_id, rubric, reader, signature) -> future of {slot: ReadingResult}` so budgets whose
+    #: slice is identical call the judge once per packet. The future shares verdicts across every
+    #: budget in the group; each budget stamps its own `reading_id` and `reading_budget`.
+    judge_cache: dict[tuple, asyncio.Future] = {}
+    loop = asyncio.get_running_loop()
+    # Resume dedup: if a job with the same signature already has every slot's reading in
+    # `existing_readings`, seed the dedup cache with those verdicts so a missing identical-slice
+    # budget (e.g. @5 on disk, uncapped missing) reuses them without calling the judge again.
+    for case_id, reviews, rubric, budget, reader in jobs:
+        ids = {slot: expected_reading_id(generation_id=review.generation_id, gold=gold[case_id],
+                                         rubric=rubric, reading_budget=budget,
+                                         judge_identity=judge_identity, reader_index=reader)
+               for slot, review in reviews.items()}
+        if not all(rid in existing for rid in ids.values()):
+            continue
+        sig_key = (case_id, rubric, reader, packet_signature(reviews, budget))
+        if sig_key in judge_cache:
+            continue
+        seeded = loop.create_future()
+        seeded.set_result({slot: existing[ids[slot]][1] for slot in reviews})
+        judge_cache[sig_key] = seeded
 
     def progress(was_cached: bool) -> None:
         nonlocal finished, cached
@@ -369,15 +397,32 @@ async def score_study(
         if all(rid in existing for rid in ids.values()):
             progress(True)
             return [existing[rid] for rid in ids.values()]
+        sig_key = (case_id, rubric, reader, packet_signature(reviews, budget))
+        fut = judge_cache.get(sig_key)
+        is_leader = fut is None
+        if is_leader:
+            fut = asyncio.get_running_loop().create_future()
+            judge_cache[sig_key] = fut
         try:
-            async with gate:
-                readings = await score_packet_with_runner(
-                    case_of[case_id], gold[case_id], reviews, runner=runner, rubric=rubric, reading_budget=budget,
-                    seed=seed + reader, judge_identity=judge_identity, reader_index=reader,
-                    single_review=single_review, anchor=None if single_review else anchor)
+            if is_leader:
+                async with gate:
+                    try:
+                        base_readings = await score_packet_with_runner(
+                            case_of[case_id], gold[case_id], reviews, runner=runner, rubric=rubric,
+                            reading_budget=budget, seed=seed + reader, judge_identity=judge_identity,
+                            reader_index=reader, single_review=single_review,
+                            anchor=None if single_review else anchor)
+                    except BaseException as exc:
+                        fut.set_exception(exc)
+                        raise
+                    fut.set_result(base_readings)
+            else:
+                base_readings = await fut
             found = []
             for slot in reviews:  # arm order, as a cached packet returns it
-                reading = readings[slot]
+                base = base_readings[slot]
+                reading = (base if base.reading_id == ids[slot] and base.reading_budget == budget
+                           else base.model_copy(update={"reading_id": ids[slot], "reading_budget": budget}))
                 if reading.reading_id in existing:
                     found.append(existing[reading.reading_id])
                     continue

@@ -38,6 +38,10 @@ class CaseScore:
     reached: dict[str, bool] = field(default_factory=dict)  # ask_id -> reached in a majority
     partial: dict[str, float] = field(default_factory=dict)  # ask_id -> share of readings judged partial
     findings: float = 0.0  # mean findings shown
+    #: Per-reader raw counts for micro precision across cases: `reader_index -> (distinct reached
+    #: finding indices, findings shown)`. An arm row sums these across cases per reader before
+    #: dividing, so a 1-ask PR with 1 finding never outweighs a 9-finding PR in precision.
+    reader_precision: dict[int, tuple[int, int]] = field(default_factory=dict)
 
     @property
     def asks(self) -> int:
@@ -60,6 +64,11 @@ class ArmRow(StrictModel):
     ask_micro_recall: float | None
     pr_macro_recall: float | None
     partial_rate: float | None  # ask-micro share of partial verdicts, never in the recall above
+    #: Volume-weighted micro ask-precision: for each reader, `sum of distinct reached finding
+    #: indices across PRs / sum of findings shown across PRs` (readers with no shown findings are
+    #: skipped), averaged across readers. `None` when no reader was shown any findings in the
+    #: stratum. A 1-finding PR never outweighs a 9-finding PR.
+    ask_precision: float | None
     quiet_prs: int
     quiet_burden: float | None  # mean findings per quiet PR
     mean_findings: float | None  # mean findings per PR, all PRs
@@ -107,10 +116,10 @@ class StudyReport(StrictModel):
 
 def _render_tables(rows: Sequence[ArmRow], paired: Sequence[PairedRow]) -> str:
     lines = ["| stratum | rubric | budget | arm | PRs (asks) | asks | ask-micro | PR-macro | partial | "
-             "quiet PRs | findings/quiet PR | findings/PR |", "|" + "---|" * 12]
+             "ask-precision | quiet PRs | findings/quiet PR | findings/PR |", "|" + "---|" * 13]
     lines += [f"| {r.stratum} | {r.rubric} | {budget_label(r.budget)} | {r.arm} | {r.prs} ({r.prs_with_asks}) "
               f"| {r.asks} | {_num(r.ask_micro_recall)} | {_num(r.pr_macro_recall)} | {_num(r.partial_rate)} "
-              f"| {r.quiet_prs} "
+              f"| {_num(r.ask_precision)} | {r.quiet_prs} "
               f"| {_num(r.quiet_burden)} | {_num(r.mean_findings)} |" for r in rows]
     if paired:
         lines += ["", "| stratum | rubric | budget | treatment − baseline | Δ ask-micro [95% CI] | "
@@ -165,6 +174,9 @@ def score_cases(
             score.credit[ask.ask_id] = mean(credit_of[v] for v in verdicts)
             score.reached[ask.ask_id] = sum(v == "reached" for v in verdicts) * 2 > len(verdicts)
             score.partial[ask.ask_id] = mean(v == "partial" for v in verdicts)
+        for r in group:
+            distinct = len({v.finding_index for v in r.verdicts if v.verdict == "reached"})
+            score.reader_precision[r.reader_index] = (distinct, r.finding_count)
         scores[(rubric, budget, arm)][case_id] = score
     return dict(scores)
 
@@ -177,6 +189,17 @@ def _macro(cases: Sequence[CaseScore]) -> float:
     return mean(c.recall for c in cases)
 
 
+def _micro_ask_precision(cases: Mapping[str, CaseScore]) -> float | None:
+    """Micro precision across cases, averaged across readers; skips readers with no shown findings."""
+    by_reader: dict[int, list[int]] = defaultdict(lambda: [0, 0])  # reader -> [reached, shown]
+    for case in cases.values():
+        for reader, (reached, shown) in case.reader_precision.items():
+            by_reader[reader][0] += reached
+            by_reader[reader][1] += shown
+    per_reader = [reached / shown for reached, shown in by_reader.values() if shown]
+    return mean(per_reader) if per_reader else None
+
+
 def arm_row(stratum: str, rubric: str, budget: int | None, arm: str, cases: Mapping[str, CaseScore]) -> ArmRow:
     asked = [c for c in cases.values() if c.asks]
     quiet = [c for c in cases.values() if not c.asks]
@@ -186,6 +209,7 @@ def arm_row(stratum: str, rubric: str, budget: int | None, arm: str, cases: Mapp
         ask_micro_recall=_micro(asked) if asked else None,
         pr_macro_recall=_macro(asked) if asked else None,
         partial_rate=sum(sum(c.partial.values()) for c in asked) / sum(c.asks for c in asked) if asked else None,
+        ask_precision=_micro_ask_precision(cases),
         quiet_prs=len(quiet), quiet_burden=mean(c.findings for c in quiet) if quiet else None,
         mean_findings=mean(c.findings for c in cases.values()) if cases else None,
     )
