@@ -12,7 +12,7 @@ import test_export
 from test_runtime_and_reviewers import PR_CUTOFF, Script, make_pr, mock_runtime, run, write_catalogue
 
 from ape_review import runtime
-from ape_review.config import generation_id, run_inputs
+from ape_review.config import load_study, run_inputs
 from ape_review.reviewers.conventions import (
     ConventionReviewer,
     ConventionsConfig,
@@ -20,7 +20,7 @@ from ape_review.reviewers.conventions import (
     FixedConventionsConfig,
 )
 from ape_review.runtime import render_prompt
-from ape_review.schema import PRInput
+from ape_review.schema import PRInput, TextProvenance, sha256_json
 
 ROOT = Path(__file__).resolve().parents[2]
 # The export tests' fixtures: a release and a corpus to export a set from.
@@ -190,35 +190,36 @@ def test_the_conventions_config_keeps_the_fields_the_sealed_runs_were_identified
         "enable_compare_client"]
 
 
-#: One sealed nov10_two_model_repl cell per conventions arm (Opus 5.5 on PR 28649), as its
-#: `inputs.json` records it. Pinned here so a drifting identity fails without the archive on disk.
-SEALED_28649 = {"case_id": "mathlib4#28649@d44c2a8887c5",
-                "patch_sha256": "16c44a922fe63f5894d6068f3f1e674548c77bdb9694d30935e306284243661a",
-                "pr_text_sha256": "eb6f00b10e626ad02d8d4f7dceb2c5b697e40d3a9fe9dd82f6a914ebd2bbaacd",
-                "cutoff_at": "2025-08-19T16:42:55Z",
-                "corpus_digests": {"catalogue_path": "2033f640139a806a3f12bbc7c3ce09bd5ab8480997acac2934e32124e4d66068"}}
+# From the sealed Opus cells for PR 28649 in the two Nov10 studies.
 SEALED_ARMS = {
-    "conventions_raw": ({"delivery_mode": "raw_sentences"},
-                        "9178216f357b8b5368bce50004e99986bb164b399d5e44042bae27b9e97a7ee5",
+    "conventions_raw": ("9178216f357b8b5368bce50004e99986bb164b399d5e44042bae27b9e97a7ee5",
                         "fe180a6d992354c5b99726edc04c0652581e60e04fb6d07c54dea25d6e0ecee8"),
-    "conventions_ranked": ({"delivery_mode": "ranked_cap", "max_conventions": 8, "drop_followed": True},
-                           "ae00f870656f9ba9aa438399225715aa0f246702a67eeab9e6d8f6bd481fe43e",
+    "conventions_ranked": ("ae00f870656f9ba9aa438399225715aa0f246702a67eeab9e6d8f6bd481fe43e",
                            "3d82c7f008f33cfb032f980e2291df6966267345b070a7b1035e6c539cda024b"),
+    "conventions_oracle": ("ff24f662a3a5cf9be97b9d462ac72888fc80f17c4cb95068935629dce86ab2e1",
+                           "85eca66f799e9bbe7ac99727604aba1949222355afe4917a139daf8182cdf1db"),
 }
 
 
 @pytest.mark.parametrize("arm", sorted(SEALED_ARMS))
-def test_the_sealed_conventions_arms_keep_their_pinned_identities(arm):
-    """`reviewer_id` from the tracked configs and prompts alone; `generation_id` from it and the
-    sealed cell's recorded inputs. Both are the values in the sealed archive."""
-    settings, expected_reviewer, expected_generation = SEALED_ARMS[arm]
-    inputs = run_inputs(reviewer="conventions", model="opus_5_5", scaffold="claude_code_sub", case=make_pr(),
-                        reviewer_config={"catalogue_path": "data/ape_review_sets/august_2025_shared/catalogue.json",
-                                         **settings},
-                        configs_root=ROOT / "configs")
-    assert inputs.reviewer_id == expected_reviewer
-    assert generation_id(reviewer_id=inputs.reviewer_id, workspace_key="", parent_generation_id=None,
-                         sample_index=0, **SEALED_28649) == expected_generation
+def test_the_sealed_conventions_arms_keep_their_pinned_identities(arm, monkeypatch):
+    # Replay with the corpus digests from inputs.json even on a checkout without the exported files.
+    digests = {
+        "catalogue.json": "2033f640139a806a3f12bbc7c3ce09bd5ab8480997acac2934e32124e4d66068",
+        "oracle_selections.json": "f41e72b3a099a0c1e9844753970b33af2b990f39a23c2cdadcf4e55cf83e0e67",
+    }
+    monkeypatch.setattr("ape_review.config.file_digest", lambda path: digests[Path(path).name])
+    study = load_study("nov10_two_model_repl" if arm == "conventions_ranked" else "nov10_four_arm_oracle",
+                       ROOT / "configs")
+    spec = next(a for a in study.arms if a.name == arm)
+    case = make_pr().model_copy(update={
+        "case_id": "mathlib4#28649@d44c2a8887c5",
+        "patch_sha256": "16c44a922fe63f5894d6068f3f1e674548c77bdb9694d30935e306284243661a",
+        "title": TextProvenance(status="withheld"), "description": TextProvenance(status="absent")})
+    inputs = run_inputs(reviewer=spec.reviewer, reviewer_config=spec.config, case=case,
+                        model="opus_5_5", scaffold="claude_code_sub", configs_root=ROOT / "configs",
+                        cutoff_at="2025-08-19T16:42:55Z")
+    assert (inputs.reviewer_id, inputs.generation_id) == SEALED_ARMS[arm]
 
 
 NOV10_CASES = ROOT / "data/ape_review_sets/nov10/cases.jsonl"
@@ -227,13 +228,19 @@ RUNS = ROOT / ".ape/ape_review/runs"
 
 @pytest.mark.skipif(not (NOV10_CASES.is_file() and RUNS.is_dir()),
                     reason="needs the exported nov10 set and the shared run archive")
-def test_the_sealed_nov10_two_model_replication_is_still_fully_cached(tmp_path, monkeypatch, capsys):
+@pytest.mark.parametrize(("study", "matrix_digest"), [
+    ("nov10_two_model_repl", "c28e624d69cc1baa544cd7f051e2bd8cbc9e5857f4f70f02c92dfd55d48d3172"),
+    ("nov10_four_arm_oracle", "276036ac58a9313c497cbafee176aa307c0b9d2fc92b3bb35d5f0faed16e96c6"),
+])
+def test_sealed_nov10_matrices_are_still_fully_cached(study, matrix_digest, tmp_path, monkeypatch, capsys):
     from ape_review.cli import main
 
     monkeypatch.chdir(ROOT)
-    assert main(["study", "plan", "nov10_two_model_repl", "--json", "--studies-root", str(tmp_path)]) == 0
+    assert main(["study", "plan", study, "--json", "--studies-root", str(tmp_path)]) == 0
     plan = json.loads(capsys.readouterr().out)
     assert (plan["total_sessions"], plan["cached_sessions"]) == (80, 80)
+    fields = ("arm", "model", "scaffold", "case_id", "sample_index", "generation_id")
+    assert sha256_json(sorted([c[key] for key in fields] for c in plan["cells"])) == matrix_digest
 
 
 # --- the oracle selection export ------------------------------------------------------------------
