@@ -403,6 +403,12 @@ def test_inputs_are_written_verbatim_before_dispatch(tmp_path: Path) -> None:
     assert seen[0].prompts["user"] == "Review this diff:\n+theorem foo"
 
 
+def test_execute_inputs_omit_the_mock_key(tmp_path: Path) -> None:
+    with RunArchive(tmp_path, GEN) as archive:
+        path = archive.prepare_inputs(_inputs(mock=False))
+        assert "mock" not in json.loads(path.read_bytes())
+
+
 # Invariant 11: crash between files is recovered with zero new sessions.
 
 
@@ -625,7 +631,7 @@ def test_recovery_refuses_a_stranded_review_from_another_case(tmp_path: Path, mo
     monkeypatch.undo()
     _replace_json(tmp_path / GEN / REVIEW, CASE, "mathlib4#99999@fff")
     before = _snapshot(tmp_path)
-    with RunArchive(tmp_path, GEN) as archive, pytest.raises(ArchiveIntegrityError, match="another generation"):
+    with RunArchive(tmp_path, GEN) as archive, pytest.raises(ArchiveIntegrityError, match="review case"):
         archive.recover_on_resume()
     assert _snapshot(tmp_path) == before
 
@@ -712,6 +718,29 @@ def test_run_archived_calls_once_requeues_a_failure_and_then_serves_the_seal(tmp
     assert asyncio.run(run_archived(tmp_path, _inputs(), produce)) == _review()
     assert asyncio.run(run_archived(tmp_path, _inputs(), produce)) == _review()
     assert len(calls) == 2 and (tmp_path / GEN / "failure-1.json").is_file()
+
+
+@pytest.mark.parametrize("sealed", [False, True], ids=["stranded", "sealed"])
+def test_mock_resume_reads_each_evidence_file_once(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, sealed: bool) -> None:
+    inputs = _inputs(mock=True)
+    runs_root = tmp_path / ".mock"
+    record = _run(runs_root, inputs, Dispatcher(lambda: _review()))
+    run_dir = runs_root / GEN
+    if not sealed:
+        (run_dir / ARCHIVE).unlink()
+
+    reads = []
+    read_bytes = Path.read_bytes
+
+    def track_read(path: Path) -> bytes:
+        if path.parent == run_dir:
+            reads.append(path.name)
+        return read_bytes(path)
+
+    monkeypatch.setattr(Path, "read_bytes", track_read)
+    assert asyncio.run(run_archived(runs_root, inputs, pytest.fail)) == record.review
+    assert sorted(reads) == sorted([INPUTS, REVIEW] + ([ARCHIVE] if sealed else []))
+    assert json.loads(read_bytes(run_dir / ARCHIVE)) == record.model_dump(exclude={"review"})
 
 
 @pytest.mark.parametrize("sealed", [False, True], ids=["stranded", "sealed"])

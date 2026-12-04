@@ -143,14 +143,14 @@ def _workspace_ready(args: argparse.Namespace) -> Callable[[PRInput], bool]:
     return lambda case: reviewed_workspace_ready(case, workspaces_root=args.workspaces_root)
 
 
-def _plan(args: argparse.Namespace, study: Any, case_set: Any, cases: list[PRInput]) -> Any:
+def _plan(args: argparse.Namespace, study: Any, case_set: Any, cases: list[PRInput], *,
+          refuse_mismatch: bool = False) -> Any:
     from ape_review.bench.study import archived_in, plan_study
 
     path = args.cutoffs or case_set.cutoffs_path
     cutoffs = json.loads(Path(path).read_text(encoding="utf-8")) if path else None
     corpora = case_set.corpora()
-    is_cached = archived_in(args.runs_root, mock=args.mock,
-                            refuse_mismatch=args.study_command in ("run", "score") and args.execute)
+    is_cached = archived_in(args.runs_root, mock=args.mock, refuse_mismatch=refuse_mismatch)
     return plan_study(
         study, cases, cutoffs=cutoffs, is_cached=is_cached,
         generation_id_for=lambda **cell: arm_inputs(args.configs_root, corpora=corpora, **cell).generation_id,
@@ -346,7 +346,7 @@ def cmd_run(args: argparse.Namespace, hooks: RuntimeHooks) -> int:
     from ape_review.bench.study import run_study
 
     study, case_set, cases = _load_study(args)
-    plan = _plan(args, study, case_set, cases)
+    plan = _plan(args, study, case_set, cases, refuse_mismatch=True)
     if args.execute and (problems := _execute_blockers(study, case_set, cases, plan)):
         raise CliError("refusing --execute: " + "; ".join(problems))
     case_of, arm_of = {c.case_id: c for c in cases}, {a.name: a for a in study.arms}
@@ -442,7 +442,7 @@ def cmd_score(args: argparse.Namespace, hooks: RuntimeHooks) -> int:
     if scorer is None or case_set.gold_path is None:
         raise CliError(f"{study.study_id}: scoring needs a scorer block and the case set's gold_path")
     gold = load_gold_references(case_set.gold_path)
-    plan = _plan(args, study, case_set, cases)
+    plan = _plan(args, study, case_set, cases, refuse_mismatch=True)
     study_dir = _study_dir(args, study)
     out = args.out or study_dir.readings_path
     existing = study_dir.load_readings(out)

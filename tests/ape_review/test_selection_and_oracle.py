@@ -190,19 +190,25 @@ def test_the_conventions_config_keeps_the_fields_the_sealed_runs_were_identified
         "enable_compare_client"]
 
 
-# From the sealed Opus cells for PR 28649 in the two Nov10 studies.
+# From the sealed cells for PR 28649 in the two Nov10 studies.
 SEALED_ARMS = {
-    "conventions_raw": ("9178216f357b8b5368bce50004e99986bb164b399d5e44042bae27b9e97a7ee5",
-                        "fe180a6d992354c5b99726edc04c0652581e60e04fb6d07c54dea25d6e0ecee8"),
-    "conventions_ranked": ("ae00f870656f9ba9aa438399225715aa0f246702a67eeab9e6d8f6bd481fe43e",
-                           "3d82c7f008f33cfb032f980e2291df6966267345b070a7b1035e6c539cda024b"),
-    "conventions_oracle": ("ff24f662a3a5cf9be97b9d462ac72888fc80f17c4cb95068935629dce86ab2e1",
-                           "85eca66f799e9bbe7ac99727604aba1949222355afe4917a139daf8182cdf1db"),
+    ("conventions_raw", "opus_5_5"): (
+        "9178216f357b8b5368bce50004e99986bb164b399d5e44042bae27b9e97a7ee5",
+        "fe180a6d992354c5b99726edc04c0652581e60e04fb6d07c54dea25d6e0ecee8"),
+    ("conventions_raw", "elm_gpt_6_2_sol"): (
+        "037e792ec75698e902c362966f0a5ee17d1c5d8480b6cd903d09a2b499f7f936",
+        "042510c9f9214d62f18359298a0145481d3e063b612a96feb2560a207a5a20e5"),
+    ("conventions_ranked", "opus_5_5"): (
+        "ae00f870656f9ba9aa438399225715aa0f246702a67eeab9e6d8f6bd481fe43e",
+        "3d82c7f008f33cfb032f980e2291df6966267345b070a7b1035e6c539cda024b"),
+    ("conventions_oracle", "opus_5_5"): (
+        "ff24f662a3a5cf9be97b9d462ac72888fc80f17c4cb95068935629dce86ab2e1",
+        "85eca66f799e9bbe7ac99727604aba1949222355afe4917a139daf8182cdf1db"),
 }
 
 
-@pytest.mark.parametrize("arm", sorted(SEALED_ARMS))
-def test_the_sealed_conventions_arms_keep_their_pinned_identities(arm, monkeypatch):
+@pytest.mark.parametrize(("arm", "model"), sorted(SEALED_ARMS))
+def test_the_sealed_conventions_arms_keep_their_pinned_identities(arm, model, monkeypatch):
     # Replay with the corpus digests from inputs.json even on a checkout without the exported files.
     digests = {
         "catalogue.json": "2033f640139a806a3f12bbc7c3ce09bd5ab8480997acac2934e32124e4d66068",
@@ -217,9 +223,9 @@ def test_the_sealed_conventions_arms_keep_their_pinned_identities(arm, monkeypat
         "patch_sha256": "16c44a922fe63f5894d6068f3f1e674548c77bdb9694d30935e306284243661a",
         "title": TextProvenance(status="withheld"), "description": TextProvenance(status="absent")})
     inputs = run_inputs(reviewer=spec.reviewer, reviewer_config=spec.config, case=case,
-                        model="opus_5_5", scaffold="claude_code_sub", configs_root=ROOT / "configs",
+                        model=model, scaffold="claude_code_sub", configs_root=ROOT / "configs",
                         cutoff_at="2025-08-19T16:42:55Z")
-    assert (inputs.reviewer_id, inputs.generation_id) == SEALED_ARMS[arm]
+    assert (inputs.reviewer_id, inputs.generation_id) == SEALED_ARMS[arm, model]
 
 
 NOV10_CASES = ROOT / "data/ape_review_sets/nov10/cases.jsonl"
