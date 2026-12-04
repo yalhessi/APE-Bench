@@ -242,7 +242,7 @@ def test_cut_artifacts_are_dropped_and_appended_lines_numbered_as_in_the_whole_f
 
     found = Diagnostics(0, (Message("warning", "own", 4), Message("warning", "unclosed", 7),
                             Message("information", "axioms", 9), Message("error", "late", 9)))
-    assert [m.text for m in drop_cut_artifacts(found, 7).messages] == ["own", "axioms", "late"]
+    assert [m.text for m in drop_cut_artifacts(found, 6).messages] == ["own", "axioms", "late"]
     assert [m.line for m in shift_lines_after(found, 7, 10).messages] == [4, 7, 19, 19]
 
 
@@ -327,6 +327,30 @@ def test_sorry_in_a_module_file_is_a_forbidden_axiom_despite_the_module_refusal(
     assert any("axiom check failed" in w and "module" in w for w in bad.introduced_warnings)
     assert good.outcome == "compiled" and good.success is True and good.forbidden_axioms == []
     assert any("axiom check failed" in w and "module" in w for w in good.introduced_warnings)
+
+
+def test_a_preexisting_sorry_elsewhere_in_a_module_file_does_not_reject_a_clean_edit(tmp_path, fake):
+    """Baseline already contains `declaration uses 'sorry'` on an earlier theorem; a clean edit to
+    a later theorem has the same sorry-warning count as baseline, so no synthesized sorryAx."""
+
+    script, _ = fake
+    foo_with_bar_sorry = MODULE_FOO.replace("theorem bar : True := by\n  trivial",
+                                             "theorem bar : True := by\n  sorry")
+    ws = make_workspace(tmp_path / "ws", {"Mathlib/Foo.lean": foo_with_bar_sorry})
+    pool = make_pool(script)
+    verifier = make_server_verifier(ws, pool)
+
+    async def scenario():
+        return await verifier.verify_edit(path="Mathlib/Foo.lean", declaration="Foo.baz",
+                                          new_declaration="theorem baz : 1 = 1 := by\n  simp")
+
+    try:
+        result = run(scenario())
+    finally:
+        pool.close_all()
+    assert result.outcome == "compiled" and result.success is True
+    assert result.forbidden_axioms == []
+    assert "declaration uses 'sorry'" not in " ".join(result.introduced_warnings)
 
 
 def test_sorry_is_a_forbidden_axiom_and_can_be_turned_off(tmp_path, fake):

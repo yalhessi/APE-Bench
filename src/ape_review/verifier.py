@@ -338,6 +338,9 @@ _AXIOMS_RE = re.compile(r"'(?P<name>.+?)' depends on axioms: \[(?P<axioms>[^\]]*
 _MODULE_AXIOM_REFUSAL_RE = re.compile(r"cannot use `#print axioms` in a `module`")
 #: The `sorry` axiom's native warning; Lean switched from `'sorry'` to `` `sorry` `` mid-2025.
 _DECLARATION_USES_SORRY_RE = re.compile(r"declaration uses [`']sorry[`']")
+#: `set_option warn.sorry false` (or whitespace-equivalent) silences the sorry warning, so the
+#: module-refusal fallback cannot rely on seeing it.
+_WARN_SORRY_FALSE_RE = re.compile(r"\bset_option\s+warn\.sorry\s+false\b")
 _HEADER_ITEM_RE = re.compile(  # trivia, `module`/`prelude`, or one import; block comments do not nest here
     r"\s+|--[^\n]*|/-.*?-/|(?:module|prelude)\b"
     r"|(?:public\s+|private\s+)?(?:meta\s+)?import\s+(?:all\s+)?(?P<module>\S+)", re.S)
@@ -587,13 +590,19 @@ class ColdLeanVerifier:
         return parse_diagnostics(stdout, stderr, code_)
 
     async def _compile_checked(self, code: str, declarations: Sequence[str],
-                               options: dict[str, str]) -> Diagnostics:
-        """Compile with `#print axioms` appended for `declarations` (`with_axiom_checks`)."""
+                               options: dict[str, str]) -> tuple[Diagnostics, int | None, str | None]:
+        """Compile with `#print axioms` appended for `declarations` (`with_axiom_checks`).
+
+        Returns the raw diagnostics, the code's own last line, and the exact source Lean saw.
+        `last` and `source` are `None` when no checks were appended. The caller must pass the
+        result through `settle_axiom_checks` with the edit's baseline messages so an unrelated
+        preexisting `sorry` elsewhere in the file never rejects a clean edit.
+        """
 
         if not declarations:
-            return await self._compile(code, options)
+            return await self._compile(code, options), None, None
         text, last = with_axiom_checks(code, declarations)
-        return settle_axiom_checks(await self._compile(text, options), last, declarations)
+        return await self._compile(text, options), last, text
 
     def seed_baseline(self, rel_path: str, baseline: Diagnostics) -> None:
         """Record an already-computed baseline for `rel_path` without overwriting a cached one."""
@@ -644,8 +653,10 @@ class ColdLeanVerifier:
                 current = baseline = await baseline_run
             else:
                 checked = edit.declarations if check_axioms else ()
-                baseline, current = await asyncio.gather(
+                baseline, (current_raw, last, source) = await asyncio.gather(
                     baseline_run, self._compile_checked(edit.edited, checked, options))
+                current = (settle_axiom_checks(current_raw, last, checked, baseline.messages, source)
+                           if last is not None else current_raw)
         except EditRequestError as exc:
             return VerifyResult(mode=mode, outcome="invalid_request", success=no_success, error=str(exc))
         except Exception as exc:  # noqa: BLE001 -- any failure to run Lean is the tool's, not the edit's
@@ -661,8 +672,11 @@ class ColdLeanVerifier:
             return VerifyResult(mode="snippet", outcome="invalid_request", success=False, error="code is empty")
         try:
             names = tuple(d.fullname for d in extract_proof_blocks(code) if d.fullname)
-            current = await self._compile_checked(code, names if check_axioms else (),
-                                                  await self._snippet_options())
+            checked = names if check_axioms else ()
+            current_raw, last, source = await self._compile_checked(code, checked,
+                                                                    await self._snippet_options())
+            current = (settle_axiom_checks(current_raw, last, checked, source=source)
+                       if last is not None else current_raw)
             stale = await asyncio.to_thread(self.stale_modules, parse_imports(code))
         except Exception as exc:  # noqa: BLE001
             return VerifyResult(mode="snippet", outcome="tool_error", success=False,
@@ -743,23 +757,35 @@ class ColdLeanVerifier:
 
 
 def with_axiom_checks(code: str, declarations: Sequence[str]) -> tuple[str, int]:
-    """`code` with `#print axioms` appended for `declarations`, and the code's own last line."""
+    """`code` with `#print axioms` appended for `declarations`, and the code's own last line.
 
+    `last` is the last line of `code.rstrip()` (its real content), so appended `#print axioms`
+    lines are strictly `> last` even when the source ends in trailing blank lines; otherwise
+    `settle_axiom_checks` would read a refusal on an appended line as a source error.
+    """
+
+    prefix = code.rstrip()
+    last = prefix.count("\n") + 1
     if not declarations:
-        return code, code.count("\n") + 1
+        return code, last
     checks = "\n".join(f"#print axioms {name}" for name in declarations)
-    return f"{code.rstrip()}\n\n{checks}\n", code.count("\n") + 1
+    return f"{prefix}\n\n{checks}\n", last
 
 
 def settle_axiom_checks(diagnostics: Diagnostics, last: int,
-                        declarations: Sequence[str] = ()) -> Diagnostics:
+                        declarations: Sequence[str],
+                        baseline_messages: Sequence[Message] = (),
+                        source: str = "") -> Diagnostics:
     """Attribute errors on lines past `last` (the appended checks) to the check, not the code.
 
     Dropped when the code has errors of its own (they are its echo), otherwise kept as a
     warning that the check failed. When Lean's module-system refuses `#print axioms`
-    (v4.27-v4.29 `module` files) and the file reports `declaration uses sorry`, synthesize a
-    sorryAx axioms line for each checked declaration so `forbidden_axioms` still catches the
-    `sorry`; without it the edit would read as `compiled`.
+    (v4.27-v4.29 `module` files), synthesize a `sorryAx` axioms line for each checked
+    declaration so `forbidden_axioms` catches the `sorry` the refusal would otherwise mask:
+    attributed only when the edit introduced a `declaration uses 'sorry'` warning (strictly more
+    than the baseline's count, so a preexisting `sorry` elsewhere in the file never rejects a
+    clean edit), or the source silences the sorry warning with `set_option warn.sorry false` (we
+    cannot tell whether a `sorry` is hidden, so pessimistically reject).
     """
 
     own = [m for m in diagnostics.messages if not (m.severity == "error" and (m.line or 0) > last)]
@@ -768,10 +794,16 @@ def settle_axiom_checks(diagnostics: Diagnostics, last: int,
     dropped = [m for m in diagnostics.messages if m not in own]
     failed = [Message("warning", f"axiom check failed: {m.text}", m.line) for m in dropped]
     synthesized: tuple[Message, ...] = ()
-    if declarations and any(_MODULE_AXIOM_REFUSAL_RE.search(m.text) for m in dropped) \
-            and any(_DECLARATION_USES_SORRY_RE.search(m.text) for m in own if m.severity == "warning"):
-        synthesized = tuple(Message("information", f"'{name}' depends on axioms: [sorryAx]", last)
-                            for name in declarations)
+    if declarations and any(_MODULE_AXIOM_REFUSAL_RE.search(m.text) for m in dropped):
+        baseline_sorry = sum(1 for m in baseline_messages
+                             if m.severity == "warning" and _DECLARATION_USES_SORRY_RE.search(m.text))
+        current_sorry = sum(1 for m in own
+                            if m.severity == "warning" and _DECLARATION_USES_SORRY_RE.search(m.text))
+        introduced_sorry = current_sorry > baseline_sorry
+        warn_sorry_suppressed = bool(_WARN_SORRY_FALSE_RE.search(source))
+        if introduced_sorry or warn_sorry_suppressed:
+            synthesized = tuple(Message("information", f"'{name}' depends on axioms: [sorryAx]", last)
+                                for name in declarations)
     returncode = 0 if diagnostics.returncode == 1 else diagnostics.returncode
     return replace(diagnostics, returncode=returncode, messages=tuple(own) + synthesized + tuple(failed))
 
