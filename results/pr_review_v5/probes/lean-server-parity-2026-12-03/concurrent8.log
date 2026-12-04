@@ -1,0 +1,68 @@
+== a77a0aeac5e8e691c32a65b878b02574930b5f90+304744da43f2 Mathlib/Analysis/SpecialFunctions/Log/PosLog.lean
+  v4.24.0 as_is           cold   compiled          46.54s
+  v4.24.0 valid_proof     cold   compiled          30.53s
+  v4.24.0 failing_proof   cold   compile_errors    29.37s
+  v4.24.0 sorry_proof     cold   compile_errors    30.81s
+  v4.24.0 whole_valid     cold   compiled          35.82s
+  v4.24.0 snippet_open    cold   compile_errors    38.49s
+  v4.24.0 snippet_warm    cold   compiled          76.66s
+  v4.24.0 snippet_option  cold   compile_errors    42.19s
+  v4.24.0 as_is           server compiled          48.84s
+  v4.24.0 valid_proof     server compiled           1.12s
+  v4.24.0 failing_proof   server compile_errors     0.84s
+  v4.24.0 sorry_proof     server compile_errors     0.93s
+  v4.24.0 whole_valid     server compiled           1.09s
+  v4.24.0 snippet_open    server compile_errors    64.99s
+  v4.24.0 snippet_warm    server compiled           0.09s
+  v4.24.0 snippet_option  server compile_errors     0.06s
+  concurrent x8: 64/64 agree with the sequential answers, wall 15.8s, 1 live server(s)
+== 4b627f0349938c16df37afa592c456b0a7a74fef+6d111510fcad Mathlib/Order/Interval/Set/Disjoint.lean
+  v4.29.0-rc6 as_is           cold   compiled          50.81s
+  v4.29.0-rc6 valid_proof     cold   compiled          29.45s
+  v4.29.0-rc6 failing_proof   cold   compile_errors    29.26s
+  v4.29.0-rc6 sorry_proof     cold   compiled          28.39s
+  v4.29.0-rc6 whole_valid     cold   compiled          28.50s
+  v4.29.0-rc6 snippet_open    cold   compile_errors    30.67s
+  v4.29.0-rc6 snippet_warm    cold   compiled          28.25s
+  v4.29.0-rc6 snippet_option  cold   compile_errors    29.81s
+  v4.29.0-rc6 as_is           server compiled          28.79s
+  v4.29.0-rc6 valid_proof     server compiled           0.30s
+  v4.29.0-rc6 failing_proof   server compile_errors     0.32s
+  v4.29.0-rc6 sorry_proof     server compiled           0.26s
+  v4.29.0-rc6 whole_valid     server compiled           0.33s
+  v4.29.0-rc6 snippet_open    server compile_errors    31.16s
+  v4.29.0-rc6 snippet_warm    server compiled           0.12s
+  v4.29.0-rc6 snippet_option  server compile_errors     0.10s
+  concurrent x8: 64/64 agree with the sequential answers, wall 4.9s, 2 live server(s)
+{
+  "calls": 16,
+  "agree": 16,
+  "concurrent_calls": 128,
+  "concurrent_agree": 128,
+  "server_processes_seen": 8,
+  "alive_after_close_all": [],
+  "pool_stats": {
+    "started": 2
+  },
+  "median_seconds:as_is": {
+    "cold": 48.64,
+    "server": 38.75,
+    "n": 2
+  },
+  "median_seconds:cut": {
+    "cold": 29.39,
+    "server": 0.51,
+    "n": 6
+  },
+  "median_seconds:snippet": {
+    "cold": 34.55,
+    "server": 0.04,
+    "n": 6
+  },
+  "median_seconds:whole": {
+    "cold": 32.14,
+    "server": 0.65,
+    "n": 2
+  }
+}
+exit=0

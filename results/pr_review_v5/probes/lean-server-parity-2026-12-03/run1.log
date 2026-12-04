@@ -1,0 +1,115 @@
+== e1a06ff64a663f6e55b80a82cd543c66fdb48f4c+6092b24e2f4b Mathlib/Dynamics/PeriodicPts/Lemmas.lean
+  v4.23.0-rc2 as_is           cold   compiled          53.26s
+  v4.23.0-rc2 valid_proof     cold   compiled          21.69s
+  v4.23.0-rc2 failing_proof   cold   compile_errors    20.32s
+  v4.23.0-rc2 sorry_proof     cold   compile_errors    21.27s
+  v4.23.0-rc2 whole_valid     cold   compiled          22.16s
+  v4.23.0-rc2 snippet_open    cold   compile_errors    24.22s
+  v4.23.0-rc2 snippet_warm    cold   compiled          20.98s
+  v4.23.0-rc2 snippet_option  cold   compile_errors    22.17s
+  v4.23.0-rc2 as_is           server compiled          26.25s
+  v4.23.0-rc2 valid_proof     server compiled           0.39s
+  v4.23.0-rc2 failing_proof   server compile_errors     0.22s
+  v4.23.0-rc2 sorry_proof     server compile_errors     0.19s
+  v4.23.0-rc2 whole_valid     server compiled           0.37s
+  v4.23.0-rc2 snippet_open    server compile_errors    28.81s
+  v4.23.0-rc2 snippet_warm    server compiled           0.06s
+  v4.23.0-rc2 snippet_option  server compile_errors     0.05s
+== a77a0aeac5e8e691c32a65b878b02574930b5f90+304744da43f2 Mathlib/Analysis/SpecialFunctions/Log/PosLog.lean
+  v4.24.0 as_is           cold   compiled          44.77s
+  v4.24.0 valid_proof     cold   compiled          28.35s
+  v4.24.0 failing_proof   cold   compile_errors    29.91s
+  v4.24.0 sorry_proof     cold   compile_errors    29.33s
+  v4.24.0 whole_valid     cold   compiled          27.61s
+  v4.24.0 snippet_open    cold   compile_errors    30.23s
+  v4.24.0 snippet_warm    cold   compiled          29.42s
+  v4.24.0 snippet_option  cold   compile_errors    25.20s
+  v4.24.0 as_is           server compiled          33.30s
+  v4.24.0 valid_proof     server compiled           0.96s
+  v4.24.0 failing_proof   server compile_errors     0.79s
+  v4.24.0 sorry_proof     server compile_errors     0.81s
+  v4.24.0 whole_valid     server compiled           1.13s
+  v4.24.0 snippet_open    server compile_errors    38.85s
+  v4.24.0 snippet_warm    server compiled           0.10s
+  v4.24.0 snippet_option  server compile_errors     0.09s
+== 473b57441bc20a2e6d10ff18d4f10afdb025a57e+8f934922bdc5 Mathlib/Analysis/SpecialFunctions/Complex/Arctan.lean
+  v4.27.0-rc1 as_is           cold   compiled         184.64s
+  v4.27.0-rc1 valid_proof     cold   compiled          31.31s
+  v4.27.0-rc1 failing_proof   cold   compile_errors    27.99s
+  v4.27.0-rc1 sorry_proof     cold   compiled          29.99s
+  v4.27.0-rc1 whole_valid     cold   compiled          29.43s
+  v4.27.0-rc1 snippet_open    cold   compile_errors    60.84s
+  v4.27.0-rc1 snippet_warm    cold   compiled          33.80s
+  v4.27.0-rc1 snippet_option  cold   compile_errors    32.51s
+  v4.27.0-rc1 as_is           server compiled          32.91s
+  v4.27.0-rc1 valid_proof     server compiled           1.28s
+  v4.27.0-rc1 failing_proof   server compile_errors     0.60s
+  v4.27.0-rc1 sorry_proof     server compiled           0.52s
+  v4.27.0-rc1 whole_valid     server compiled           1.50s
+  v4.27.0-rc1 snippet_open    server compile_errors    48.62s
+  v4.27.0-rc1 snippet_warm    server compiled           0.22s
+  v4.27.0-rc1 snippet_option  server compile_errors     0.78s
+== 4b627f0349938c16df37afa592c456b0a7a74fef+6d111510fcad Mathlib/Order/Interval/Set/Disjoint.lean
+  v4.29.0-rc6 as_is           cold   compiled         125.99s
+  v4.29.0-rc6 valid_proof     cold   compiled          26.72s
+  v4.29.0-rc6 failing_proof   cold   compile_errors    20.27s
+  v4.29.0-rc6 sorry_proof     cold   compiled          20.11s
+  v4.29.0-rc6 whole_valid     cold   compiled          20.49s
+  v4.29.0-rc6 snippet_open    cold   compile_errors    41.17s
+  v4.29.0-rc6 snippet_warm    cold   compiled          21.24s
+  v4.29.0-rc6 snippet_option  cold   compile_errors    20.58s
+  v4.29.0-rc6 as_is           server compiled          21.03s
+  v4.29.0-rc6 valid_proof     server compiled           0.34s
+  v4.29.0-rc6 failing_proof   server compile_errors     0.25s
+  v4.29.0-rc6 sorry_proof     server compiled           0.25s
+  v4.29.0-rc6 whole_valid     server compiled           0.30s
+  v4.29.0-rc6 snippet_open    server compile_errors    23.41s
+  v4.29.0-rc6 snippet_warm    server compiled           0.14s
+  v4.29.0-rc6 snippet_option  server compile_errors     0.15s
+== dc30148764c51703bf88996506d6731c04393b85+bf53004893c7 Mathlib/Data/Nat/Prime/Basic.lean
+  v4.34.0-rc1 as_is           cold   compiled          66.14s
+  v4.34.0-rc1 valid_proof     cold   compiled          22.20s
+  v4.34.0-rc1 failing_proof   cold   compile_errors    21.64s
+  v4.34.0-rc1 sorry_proof     cold   compile_errors    21.93s
+  v4.34.0-rc1 whole_valid     cold   compiled          21.79s
+  v4.34.0-rc1 snippet_open    cold   compile_errors    43.27s
+  v4.34.0-rc1 snippet_warm    cold   compiled          26.38s
+  v4.34.0-rc1 snippet_option  cold   compiled          22.75s
+  v4.34.0-rc1 as_is           server compiled          25.80s
+  v4.34.0-rc1 valid_proof     server compiled           0.68s
+  v4.34.0-rc1 failing_proof   server compile_errors     0.32s
+  v4.34.0-rc1 sorry_proof     server compile_errors     0.32s
+  v4.34.0-rc1 whole_valid     server compiled           0.75s
+  v4.34.0-rc1 snippet_open    server compile_errors    66.91s
+  v4.34.0-rc1 snippet_warm    server compiled           0.12s
+  v4.34.0-rc1 snippet_option  server compiled           0.18s
+{
+  "calls": 40,
+  "agree": 26,
+  "server_processes_seen": 20,
+  "alive_after_close_all": [],
+  "pool_stats": {
+    "started": 5
+  },
+  "median_seconds:as_is": {
+    "cold": 66.0,
+    "server": 26.21,
+    "n": 5
+  },
+  "median_seconds:cut": {
+    "cold": 22.08,
+    "server": 0.36,
+    "n": 15
+  },
+  "median_seconds:snippet": {
+    "cold": 26.25,
+    "server": 0.03,
+    "n": 15
+  },
+  "median_seconds:whole": {
+    "cold": 22.16,
+    "server": 0.62,
+    "n": 5
+  }
+}
+exit=1
