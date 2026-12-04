@@ -38,10 +38,10 @@ class CaseScore:
     reached: dict[str, bool] = field(default_factory=dict)  # ask_id -> reached in a majority
     partial: dict[str, float] = field(default_factory=dict)  # ask_id -> share of readings judged partial
     findings: float = 0.0  # mean findings shown
-    #: Per-reader mean of `distinct reached finding indices / findings shown`, averaged across
-    #: readers. `None` when every reader showed 0 findings; otherwise readers that showed 0
-    #: findings are skipped so a quiet packet does not drag the mean to 0.
-    precision: float | None = None
+    #: Per-reader raw counts for micro precision across cases: `reader_index -> (distinct reached
+    #: finding indices, findings shown)`. An arm row sums these across cases per reader before
+    #: dividing, so a 1-ask PR with 1 finding never outweighs a 9-finding PR in precision.
+    reader_precision: dict[int, tuple[int, int]] = field(default_factory=dict)
 
     @property
     def asks(self) -> int:
@@ -64,9 +64,10 @@ class ArmRow(StrictModel):
     ask_micro_recall: float | None
     pr_macro_recall: float | None
     partial_rate: float | None  # ask-micro share of partial verdicts, never in the recall above
-    #: `distinct matched findings / total shown findings` for `reached` verdicts, averaged across
-    #: readers per PR and then across PRs with at least one reader shown some findings. `None`
-    #: when no PR contributes a defined per-reader precision (zero-finding reviews only).
+    #: Volume-weighted micro ask-precision: for each reader, `sum of distinct reached finding
+    #: indices across PRs / sum of findings shown across PRs` (readers with no shown findings are
+    #: skipped), averaged across readers. `None` when no reader was shown any findings in the
+    #: stratum. A 1-finding PR never outweighs a 9-finding PR.
     ask_precision: float | None
     quiet_prs: int
     quiet_burden: float | None  # mean findings per quiet PR
@@ -173,9 +174,9 @@ def score_cases(
             score.credit[ask.ask_id] = mean(credit_of[v] for v in verdicts)
             score.reached[ask.ask_id] = sum(v == "reached" for v in verdicts) * 2 > len(verdicts)
             score.partial[ask.ask_id] = mean(v == "partial" for v in verdicts)
-        per_reader = [len({v.finding_index for v in r.verdicts if v.verdict == "reached"}) / r.finding_count
-                      for r in group if r.finding_count]
-        score.precision = mean(per_reader) if per_reader else None
+        for r in group:
+            distinct = len({v.finding_index for v in r.verdicts if v.verdict == "reached"})
+            score.reader_precision[r.reader_index] = (distinct, r.finding_count)
         scores[(rubric, budget, arm)][case_id] = score
     return dict(scores)
 
@@ -188,17 +189,27 @@ def _macro(cases: Sequence[CaseScore]) -> float:
     return mean(c.recall for c in cases)
 
 
+def _micro_ask_precision(cases: Mapping[str, CaseScore]) -> float | None:
+    """Micro precision across cases, averaged across readers; skips readers with no shown findings."""
+    by_reader: dict[int, list[int]] = defaultdict(lambda: [0, 0])  # reader -> [reached, shown]
+    for case in cases.values():
+        for reader, (reached, shown) in case.reader_precision.items():
+            by_reader[reader][0] += reached
+            by_reader[reader][1] += shown
+    per_reader = [reached / shown for reached, shown in by_reader.values() if shown]
+    return mean(per_reader) if per_reader else None
+
+
 def arm_row(stratum: str, rubric: str, budget: int | None, arm: str, cases: Mapping[str, CaseScore]) -> ArmRow:
     asked = [c for c in cases.values() if c.asks]
     quiet = [c for c in cases.values() if not c.asks]
-    with_precision = [c.precision for c in cases.values() if c.precision is not None]
     return ArmRow(
         stratum=stratum, rubric=rubric, budget=budget, arm=arm, prs=len(cases), prs_with_asks=len(asked),
         asks=sum(c.asks for c in asked),
         ask_micro_recall=_micro(asked) if asked else None,
         pr_macro_recall=_macro(asked) if asked else None,
         partial_rate=sum(sum(c.partial.values()) for c in asked) / sum(c.asks for c in asked) if asked else None,
-        ask_precision=mean(with_precision) if with_precision else None,
+        ask_precision=_micro_ask_precision(cases),
         quiet_prs=len(quiet), quiet_burden=mean(c.findings for c in quiet) if quiet else None,
         mean_findings=mean(c.findings for c in cases.values()) if cases else None,
     )

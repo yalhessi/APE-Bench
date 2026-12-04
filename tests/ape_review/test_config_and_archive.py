@@ -744,12 +744,27 @@ def test_v1_reading_id_is_stable_and_v2_rubric_does_not_collide() -> None:
     assert reading_id(rubric_id="resolution_v2", **base) != reading_id(rubric_id="resolution_v1", **base)
 
 
-def test_nov10_generation_id_is_stable_across_scorer_changes() -> None:
-    """generation_id is independent of any scorer setting; its hash never drifts."""
-    gid = generation_id(reviewer_id="rev-fixed", case_id="mathlib4#1@abc", patch_sha256="p-fixed",
-                        workspace_key="", pr_text_sha256="t-fixed", cutoff_at="2026-01-01T00:00:00Z",
-                        corpus_digests={}, parent_generation_id=None, sample_index=0)
-    assert gid == "2402a2b46f1bd5033123c1d692801f7535efd836418ba065c83302367ef12482"
+def test_generation_id_hash_for_fixed_inputs() -> None:
+    """Pinned generation_id for fixed inputs; also: varying ScorerConfig.reading_budgets or
+    scorer.rubrics must not change generation_id (scorer settings enter no generation identity)."""
+    from ape_review.config import ScorerConfig
+
+    def gid() -> str:
+        return generation_id(reviewer_id="rev-fixed", case_id="mathlib4#1@abc", patch_sha256="p-fixed",
+                             workspace_key="", pr_text_sha256="t-fixed", cutoff_at="2026-01-01T00:00:00Z",
+                             corpus_digests={}, parent_generation_id=None, sample_index=0)
+
+    assert gid() == "2402a2b46f1bd5033123c1d692801f7535efd836418ba065c83302367ef12482"
+
+    # Scorer settings are policy, not identity: varying the default budgets or the rubric list on
+    # ScorerConfig must leave generation_id unchanged.
+    stashed = gid()
+    for _ in (ScorerConfig(matcher_model="m", matcher_scaffold="s"),
+              ScorerConfig(matcher_model="m", matcher_scaffold="s", reading_budgets=[5, 10, None]),
+              ScorerConfig(matcher_model="m", matcher_scaffold="s", rubrics=["issue_v2", "resolution_v2"]),
+              ScorerConfig(matcher_model="m", matcher_scaffold="s", reading_budgets=[None],
+                           rubrics=["issue_v1"])):
+        assert gid() == stashed
 
 
 def test_run_archived_calls_once_requeues_a_failure_and_then_serves_the_seal(tmp_path: Path) -> None:

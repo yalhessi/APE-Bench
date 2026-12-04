@@ -338,7 +338,10 @@ async def score_study(
     the blinding needs, but keeps its cached readings and returns only the new ones beside them.
     Deduplicated by slice: budgets that produce byte-for-byte identical slices for the same
     `(case, rubric, reader)` share a single judge call; each budget still stamps its own reading
-    id and `reading_budget` on the returned reading.
+    id and `reading_budget` on the returned reading. Resume dedup also crosses budgets: when
+    `existing_readings` already holds a complete reading set for one budget in a slice-equivalent
+    group (e.g. `@5` on disk, `uncapped` missing but produces the same slice), the missing budget
+    reuses the cached verdicts without calling the judge again.
     Each new reading goes to `on_reading` as its packet finishes; `on_progress(finished, total,
     cached)` follows every packet. A failed packet does not stop the others: once all finish, a
     `RuntimeError` names how many failed, after every success has been streamed.
@@ -363,6 +366,23 @@ async def score_study(
     #: slice is identical call the judge once per packet. The future shares verdicts across every
     #: budget in the group; each budget stamps its own `reading_id` and `reading_budget`.
     judge_cache: dict[tuple, asyncio.Future] = {}
+    loop = asyncio.get_running_loop()
+    # Resume dedup: if a job with the same signature already has every slot's reading in
+    # `existing_readings`, seed the dedup cache with those verdicts so a missing identical-slice
+    # budget (e.g. @5 on disk, uncapped missing) reuses them without calling the judge again.
+    for case_id, reviews, rubric, budget, reader in jobs:
+        ids = {slot: expected_reading_id(generation_id=review.generation_id, gold=gold[case_id],
+                                         rubric=rubric, reading_budget=budget,
+                                         judge_identity=judge_identity, reader_index=reader)
+               for slot, review in reviews.items()}
+        if not all(rid in existing for rid in ids.values()):
+            continue
+        sig_key = (case_id, rubric, reader, packet_signature(reviews, budget))
+        if sig_key in judge_cache:
+            continue
+        seeded = loop.create_future()
+        seeded.set_result({slot: existing[ids[slot]][1] for slot in reviews})
+        judge_cache[sig_key] = seeded
 
     def progress(was_cached: bool) -> None:
         nonlocal finished, cached

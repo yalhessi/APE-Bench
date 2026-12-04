@@ -12,7 +12,6 @@ scorer:
   matcher_model: opus_5_5
   matcher_scaffold: claude_code_sub
   rubrics: [issue_v1, resolution_v1]
-  reading_budgets: [5, 10, null]
   anchor_arm: solo
 arms:
   - name: solo
