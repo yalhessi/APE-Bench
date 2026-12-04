@@ -875,14 +875,14 @@ def cut_after_edit(original: str, edited: str, declarations: Sequence[str] = ())
 
 
 def drop_cut_artifacts(diagnostics: Diagnostics, end_line: int) -> Diagnostics:
-    """Warnings at or past the cut file's end (`end_line`) are the cut's, not the edit's.
+    """Warnings past the cut file's last content line (`end_line`) are the cut's, not the edit's.
 
     The cut ends before the file's closing `end`s, so an end-of-file linter (Mathlib's
     `linter.style.missingEnd`, "unclosed sections or namespaces") warns about a file that the
     edit never ended early. Past `end_line` lie only the end of file and the appended axiom
     checks, whose own output is information and whose errors `settle_axiom_checks` handles."""
 
-    kept = tuple(m for m in diagnostics.messages if not (m.severity == "warning" and (m.line or 0) >= end_line))
+    kept = tuple(m for m in diagnostics.messages if not (m.severity == "warning" and (m.line or 0) > end_line))
     return diagnostics if len(kept) == len(diagnostics.messages) else Diagnostics(
         diagnostics.returncode, kept, diagnostics.stderr)
 
@@ -1040,7 +1040,8 @@ class ServerLeanVerifier:
                     raise
         if cut:
             current = drop_cut_artifacts(current, last)
-        current = settle_axiom_checks(current, last) if checked else current
+        current = (settle_axiom_checks(current, last, checked, baseline.messages, body)
+                   if checked else current)
         if cut:  # the appended checks' lines, numbered as in the whole edited file
             current = shift_lines_after(current, last, edit.edited.rstrip().count("\n") - text.rstrip().count("\n"))
         return current, baseline
@@ -1085,8 +1086,8 @@ class ServerLeanVerifier:
             return VerifyResult(mode="snippet", outcome="tool_error", success=False,
                                 error=f"{type(exc).__name__}: {exc}", wall_seconds=time.monotonic() - started)
         self.route_log.append("snippet")
-        result = snippet_result(settle_axiom_checks(current, last) if names else current, stale,
-                                check_axioms=check_axioms)
+        result = snippet_result(settle_axiom_checks(current, last, names, source=body) if names else current,
+                                stale, check_axioms=check_axioms)
         result.wall_seconds = time.monotonic() - started
         return result
 

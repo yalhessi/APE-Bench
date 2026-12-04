@@ -405,6 +405,115 @@ def test_a_failed_axiom_check_on_a_clean_declaration_is_a_warning_not_an_error(w
     assert result.outcome == "compiled" and result.introduced_errors == []
     assert any("axiom check failed" in w for w in result.introduced_warnings)
 
+
+# Lean v4.27-v4.29 `module` files refuse `#print axioms`. Without the synthesized sorryAx
+# information, a `sorry` edit on such a file would report `compiled`
+# (`docs/todo/axiom-check-module-files.md`).
+MODULE_REFUSAL = (
+    "cannot use `#print axioms` in a `module`; consider temporarily removing "
+    "the `module` header or placing the command in a separate file"
+)
+MODULE_FOO = "module\n\n" + FOO
+MODULE_FILES = {**FILES, "Mathlib/Foo.lean": MODULE_FOO}
+SORRY_EDIT = dict(path="Mathlib/Foo.lean", declaration="qux", new_declaration="theorem qux : True := sorry")
+
+
+@pytest.fixture
+def module_workspace(tmp_path) -> Path:
+    return write_tree(tmp_path / "head", MODULE_FILES)
+
+
+@pytest.mark.parametrize("sorry_warning", ["declaration uses 'sorry'", "declaration uses `sorry`"])
+def test_sorry_in_a_module_file_is_still_a_forbidden_axiom(module_workspace, sorry_warning):
+    seen = []
+
+    def respond(code, cwd):
+        if "#print axioms" not in code:
+            return [], 0
+        seen.append(code)
+        return [("warning", sorry_warning, 10), ("error", MODULE_REFUSAL, 99)], 1
+
+    fake = FakeLean(respond)
+    result = run(verifier(module_workspace, fake).verify_edit(**SORRY_EDIT))
+    assert result.outcome == "compile_errors" and result.success is False
+    assert result.forbidden_axioms == ["sorryAx"]
+    assert any("sorryAx" in e for e in result.introduced_errors)
+    assert seen and seen[-1].lstrip().startswith("module") and "sorry" in seen[-1]
+    assert seen[-1].rstrip().endswith("#print axioms Foo.qux")
+
+
+def test_a_clean_edit_in_a_module_file_still_compiles_despite_the_refusal(module_workspace):
+    seen = []
+
+    def respond(code, cwd):
+        if "#print axioms" not in code:
+            return [], 0
+        seen.append(code)
+        return [("error", MODULE_REFUSAL, 99)], 1
+
+    result = run(verifier(module_workspace, FakeLean(respond)).verify_edit(**EDIT))
+    assert result.outcome == "compiled" and result.success is True
+    assert result.forbidden_axioms == []
+    assert any("axiom check failed" in w for w in result.introduced_warnings)
+    assert seen and seen[-1].lstrip().startswith("module") and "by simp" in seen[-1] and "sorry" not in seen[-1]
+
+
+def test_trailing_blank_lines_do_not_shift_appended_checks_into_the_source(tmp_path):
+    """`with_axiom_checks` must base `last` on the stripped prefix: a file ending in two blank
+    lines would otherwise count line numbers past them, and the refusal on an appended check
+    would land at `line <= last`, be read as a source error, and reject a clean edit."""
+
+    files = {**MODULE_FILES, "Mathlib/Foo.lean": MODULE_FOO + "\n\n"}
+    ws = write_tree(tmp_path / "head", files)
+    seen = []
+
+    def respond(code, cwd):
+        if "#print axioms" not in code:
+            return [], 0
+        seen.append(code)
+        last_line = code.rstrip().count("\n") + 1
+        return [("error", MODULE_REFUSAL, last_line)], 1
+
+    result = run(verifier(ws, FakeLean(respond)).verify_edit(**EDIT))
+    assert result.outcome == "compiled" and result.success is True
+    assert result.forbidden_axioms == []
+    assert any("axiom check failed" in w for w in result.introduced_warnings)
+    assert seen and seen[-1].endswith("#print axioms Foo.qux\n")
+
+
+def test_a_preexisting_sorry_elsewhere_does_not_reject_a_clean_edit(module_workspace):
+    """An unrelated earlier `sorry` warning is in the baseline, so a clean edit's current
+    `sorry`-warning count equals the baseline's: no synthesized sorryAx, outcome compiled."""
+
+    def respond(code, cwd):
+        messages = [("warning", "declaration uses 'sorry'", 8)]  # the preexisting bar sorry
+        if "#print axioms" in code:
+            return messages + [("error", MODULE_REFUSAL, 99)], 1
+        return messages, 0
+
+    result = run(verifier(module_workspace, FakeLean(respond)).verify_edit(**EDIT))
+    assert result.outcome == "compiled" and result.success is True
+    assert result.forbidden_axioms == []
+    assert "declaration uses 'sorry'" not in " ".join(result.introduced_warnings)
+    assert any("declaration uses 'sorry'" in w for w in result.preexisting_warnings)
+
+
+def test_warn_sorry_false_bypass_in_a_module_file_is_still_rejected(module_workspace):
+    """`set_option warn.sorry false` silences the `declaration uses 'sorry'` warning; without the
+    bypass guard a sorry edit on a module file would read as compiled. Emit sorryAx pessimistically
+    whenever the refusal fires on a source that suppresses the warning."""
+
+    bypass_edit = dict(SORRY_EDIT, new_declaration="set_option warn.sorry false in\ntheorem qux : True := sorry")
+
+    def respond(code, cwd):
+        # No sorry warning (suppressed), only the refusal.
+        return ([("error", MODULE_REFUSAL, 99)], 1) if "#print axioms" in code else ([], 0)
+
+    result = run(verifier(module_workspace, FakeLean(respond)).verify_edit(**bypass_edit))
+    assert result.outcome == "compile_errors" and result.success is False
+    assert result.forbidden_axioms == ["sorryAx"]
+    assert any("sorryAx" in e for e in result.introduced_errors)
+
 # --- snippets and client comparison --------------------------------------------------------------
 
 def test_parse_imports_reads_the_header_only():
