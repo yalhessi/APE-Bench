@@ -20,9 +20,10 @@ from typing import Any, Literal
 
 from pydantic import Field, ValidationError, model_validator
 
+from ape_review.archive import ArchiveIntegrityError, RunArchive
 from ape_review.bench.gold import GoldError, GoldReference
 from ape_review.protocols import StudyRuntime
-from ape_review.schema import Finding, PRInput, Review, StrictModel, sha256_bytes, sha256_json
+from ape_review.schema import Finding, PRInput, Review, StrictModel, sha256_json
 
 try:  # Stage 2A owns the identity; fall back to its exact formula until it merges.
     from ape_review.config import reading_id as _reading_id
@@ -69,45 +70,14 @@ def slice_review_for_budget(review: Review, budget: int | None, *, include_messa
 # --- Archive gate ------------------------------------------------------------------------------
 
 
-def verify_scoreable_archive(run_dir: Path) -> Review:
-    """The accepted review of a harness-sealed run directory, or `UnscoreableReview`.
-
-    Requires `inputs.json`, `review.json` and an accepted `archive.json` whose digests match both.
-    """
-    run_dir = Path(run_dir)
+def verify_scoreable_archive(run_dir: Path, *, mock: bool = False) -> Review:
+    """Read an accepted, digest-verified review in the requested execution mode."""
     try:
-        from ape_review.archive import RunArchive
-    except ImportError:  # pragma: no cover - exercised only before archive.py merges
-        return _verify_sealed_files(run_dir)
-    try:
-        _, record = RunArchive.load_verified(run_dir)
-    except Exception as exc:  # ArchiveIntegrityError, or a parse error on a foreign directory
+        _, record = RunArchive.load_verified(run_dir, mock=mock)
+    except (ArchiveIntegrityError, OSError) as exc:
         raise UnscoreableReview(f"{run_dir}: {exc}") from exc
     assert record.review is not None
     return record.review
-
-
-def _verify_sealed_files(run_dir: Path) -> Review:
-    """Minimal stand-in for `RunArchive.load_verified` with the same on-disk contract."""
-    names = ("inputs.json", "review.json", "archive.json")
-    if missing := [name for name in names if not (run_dir / name).is_file()]:
-        raise UnscoreableReview(f"{run_dir}: not a harness archive, missing {missing}")
-    inputs_bytes, review_bytes, record_bytes = ((run_dir / name).read_bytes() for name in names)
-    try:
-        record, inputs = json.loads(record_bytes), json.loads(inputs_bytes)
-        review = Review.model_validate_json(review_bytes)
-    except (ValueError, ValidationError) as exc:
-        raise UnscoreableReview(f"{run_dir}: unreadable archive: {exc}") from exc
-    if record.get("status") != "accepted":
-        raise UnscoreableReview(f"{run_dir}: not an accepted review")
-    if record.get("inputs_sha256") != sha256_bytes(inputs_bytes):
-        raise UnscoreableReview(f"{run_dir}: inputs.json does not match its archived digest")
-    if record.get("review_sha256") != sha256_bytes(review_bytes):
-        raise UnscoreableReview(f"{run_dir}: review.json does not match its archived digest")
-    ids = {run_dir.name, record.get("generation_id"), inputs.get("generation_id"), review.generation_id}
-    if len(ids) != 1:
-        raise UnscoreableReview(f"{run_dir}: generation ids disagree: {sorted(map(str, ids))}")
-    return review
 
 
 # --- Verdicts and readings ---------------------------------------------------------------------

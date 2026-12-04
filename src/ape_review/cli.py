@@ -149,8 +149,10 @@ def _plan(args: argparse.Namespace, study: Any, case_set: Any, cases: list[PRInp
     path = args.cutoffs or case_set.cutoffs_path
     cutoffs = json.loads(Path(path).read_text(encoding="utf-8")) if path else None
     corpora = case_set.corpora()
+    is_cached = archived_in(args.runs_root, mock=args.mock,
+                            refuse_mismatch=args.study_command in ("run", "score") and args.execute)
     return plan_study(
-        study, cases, cutoffs=cutoffs, is_cached=archived_in(args.runs_root),
+        study, cases, cutoffs=cutoffs, is_cached=is_cached,
         generation_id_for=lambda **cell: arm_inputs(args.configs_root, corpora=corpora, **cell).generation_id,
         workspace_ready=_workspace_ready(args))
 
@@ -266,11 +268,16 @@ def cmd_pr(args: argparse.Namespace, hooks: RuntimeHooks) -> int:
         parent_generation_id=args.parent)
     run_dir = args.runs_root / inputs.generation_id
     if args.dry_run:
+        try:
+            RunArchive.load_verified(run_dir, mock=False)
+            sealed = True
+        except ArchiveError:
+            sealed = False
         print(json.dumps({"generation_id": inputs.generation_id, "case_id": pr.case_id,
                           "patch_sha256": pr.patch_sha256, "changed_files": len(pr.changed_files),
                           "reviewer": args.reviewer, "reviewer_config": inputs.effective_config,
                           "model": args.model, "scaffold": args.scaffold,
-                          "sealed": (run_dir / "archive.json").is_file()}, indent=2))
+                          "sealed": sealed}, indent=2))
         return 0
     try:
         review = asyncio.run(hooks.review(pr, inputs, archive_root=args.archive_root, mock=args.mock,
@@ -456,7 +463,7 @@ def cmd_score(args: argparse.Namespace, hooks: RuntimeHooks) -> int:
 
     try:
         scored = asyncio.run(score_study(
-            plan, cases, gold, archive_root=args.runs_root, runner=runner, rubrics=scorer.rubrics,
+            plan, cases, gold, archive_root=args.runs_root, mock=args.mock, runner=runner, rubrics=scorer.rubrics,
             reading_budgets=scorer.reading_budgets, single_review=scorer.single_review, anchor=scorer.anchor_arm,
             judge_identity={"model": scorer.matcher_model, "scaffold": scorer.matcher_scaffold, "mock": args.mock,
                             "prompts": {rubric: sha256_bytes(load_prompt(f"prompts/match_{rubric}.md").encode("utf-8"))
@@ -598,7 +605,7 @@ def cmd_selection(args: argparse.Namespace, hooks: RuntimeHooks) -> int:
             parent = None
             if cell.parent_generation_id is not None:  # the sealed parent, as review_archived reads it
                 try:
-                    parent = RunArchive.load_verified(args.runs_root / cell.parent_generation_id)[1].review
+                    parent = RunArchive.load_verified(args.runs_root / cell.parent_generation_id, mock=args.mock)[1].review
                 except Exception:  # a selection never reads its parent; an unsealed one is not needed
                     parent = None
             ctx = case_runtime(case_of[cell.case_id], inputs, archive_root=args.archive_root, mock=args.mock,

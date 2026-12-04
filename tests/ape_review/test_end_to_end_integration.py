@@ -104,6 +104,7 @@ def test_pr_mock_seals_a_verified_review_and_serves_it_again(root, capsys):
     [run_dir] = sealed(root)
     assert {p.name for p in run_dir.iterdir()} == {"inputs.json", "review.json", "archive.json"}
     inputs, record = RunArchive.load_verified(run_dir)
+    assert inputs.mock is True
     assert inputs.reviewer == "solo" and inputs.prompts["prompt_file"] == (ROOT / "prompts/solo.md").read_text()
     assert len(record.review.findings) == MOCK_ITEMS and record.review.trace[0].model == "mock"
 

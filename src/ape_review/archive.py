@@ -20,7 +20,7 @@ from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any, Literal
 
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel, Field, ValidationError
 
 from ape_review.schema import Review, StrictModel, sha256_bytes
 
@@ -46,7 +46,13 @@ class ArchiveIntegrityError(ArchiveError):
     """A run directory's files are missing, inconsistent or tampered with."""
 
 
+class ArchiveModeError(ArchiveError):
+    """A review belongs to the other execution mode."""
+
+
 class RunInputs(StrictModel):
+    # Omit the default to keep existing execute inputs byte-identical on resume.
+    mock: bool = Field(default=False, exclude_if=lambda mock: not mock)
     generation_id: str
     reviewer: str  # the registered reviewer name; with `effective_config`, what to rebuild
     reviewer_id: str
@@ -67,6 +73,17 @@ class RunInputs(StrictModel):
     models: dict[str, Any]
     scaffolds: dict[str, Any]
     sample_index: int
+
+    def is_mock_review(self, review: Review) -> bool:
+        """Pre-namespace archives recorded mock execution only in the review's step traces."""
+        return self.mock or any(step.model == "mock" for step in review.trace)
+
+    def check_review_mode(self, review: Review, run_dir: Path, *, mock: bool) -> None:
+        is_mock = self.is_mock_review(review)
+        if is_mock != mock:
+            mode = "mock" if is_mock else "execute"
+            requested = "mock" if mock else "execute"
+            raise ArchiveModeError(f"{run_dir}: refusing {mode} review in {requested} mode")
 
 
 class ArchiveRecord(StrictModel):
@@ -232,7 +249,7 @@ class RunArchive:
         _write_once(self.archive_path, _encode(record, exclude={"review"}))
         return record
 
-    def recover_on_resume(self) -> ArchiveRecord | None:
+    def recover_on_resume(self, *, mock: bool | None = None) -> ArchiveRecord | None:
         """Return the accepted record, sealing a review stranded before `archive.json`.
 
         Makes no model call. Returns None when there is no accepted review to recover, in which
@@ -243,20 +260,22 @@ class RunArchive:
         self._acquire()
         if self.archive_path.exists():
             record = self._read_record()
-            return self.load_verified(self.run_dir)[1] if record.status == "accepted" else None
+            return self.load_verified(self.run_dir, mock=mock)[1] if record.status == "accepted" else None
         if not self.review_path.exists():
             return None
         review = self._parse(Review, self.review_path)
         inputs = self._read_inputs()
         if review.generation_id != self.generation_id or review.case_id != inputs.case_id:
             raise ArchiveIntegrityError(f"{self.review_path} belongs to another generation or case")
+        if mock is not None:
+            inputs.check_review_mode(review, self.run_dir, mock=mock)
         return self._seal_accepted()
 
     # --- Verification --------------------------------------------------------------------------
 
     @staticmethod
-    def load_verified(run_dir: Path) -> tuple[RunInputs, ArchiveRecord]:
-        """Load an accepted run, checking every digest and identifier. Raises on any mismatch."""
+    def load_verified(run_dir: Path, *, mock: bool | None = None) -> tuple[RunInputs, ArchiveRecord]:
+        """Load an accepted run, checking digests, identifiers and, if requested, execution mode."""
         run_dir = Path(run_dir)
         for name in (INPUTS, REVIEW, ARCHIVE):
             if not (run_dir / name).is_file():
@@ -270,21 +289,23 @@ class RunArchive:
             raise ArchiveIntegrityError(f"{run_dir / INPUTS} does not match its archived digest")
         if sha256_bytes(review_bytes) != record.review_sha256:
             raise ArchiveIntegrityError(f"{run_dir / REVIEW} does not match its archived digest")
-        inputs = RunArchive._parse(RunInputs, run_dir / INPUTS)
-        review = RunArchive._parse(Review, run_dir / REVIEW)
+        inputs = RunArchive._parse(RunInputs, run_dir / INPUTS, inputs_bytes)
+        review = RunArchive._parse(Review, run_dir / REVIEW, review_bytes)
         ids = {run_dir.name, record.generation_id, inputs.generation_id, review.generation_id}
         if len(ids) != 1:
             raise ArchiveIntegrityError(f"{run_dir}: generation ids disagree: {sorted(ids)}")
         if review.case_id != inputs.case_id:
             raise ArchiveIntegrityError(f"{run_dir}: review case {review.case_id!r} != inputs {inputs.case_id!r}")
+        if mock is not None:
+            inputs.check_review_mode(review, run_dir, mock=mock)
         return inputs, record.model_copy(update={"review": review})
 
     # --- Internals -----------------------------------------------------------------------------
 
     @staticmethod
-    def _parse(model: type[Any], path: Path) -> Any:
+    def _parse(model: type[Any], path: Path, data: bytes | None = None) -> Any:
         try:
-            return model.model_validate_json(path.read_bytes())
+            return model.model_validate_json(path.read_bytes() if data is None else data)
         except ValidationError as exc:
             raise ArchiveIntegrityError(f"{path} is not a valid {model.__name__}: {exc}") from exc
 
@@ -313,12 +334,13 @@ async def run_archived(root: Path, inputs: RunInputs, produce: Callable[[], Awai
     Recovers a review stranded before `archive.json`, resumes an unfinished or retryable run, and
     records any exception from `produce` as a retryable failure before re-raising it.
     """
-    with RunArchive(root, inputs.generation_id) as archive:
-        if (record := archive.recover_on_resume()) is not None:
+    with RunArchive(mode_root(root, mock=inputs.mock), inputs.generation_id) as archive:
+        if (record := archive.recover_on_resume(mock=inputs.mock)) is not None:
             return record.review
         archive.prepare_inputs(inputs, resume=archive.inputs_path.is_file())
         try:
             review = await produce()
+            inputs.check_review_mode(review, archive.run_dir, mock=inputs.mock)
         except Exception as exc:
             archive.record_failure(f"{type(exc).__name__}: {exc}", retryable=True)
             raise

@@ -49,7 +49,7 @@ from ape.tasks.base import (
 from ape.tasks.lean_tasks.base import BaseLeanTask
 from ape.tasks.models import WorkspaceInfo
 from ape.tasks.packet_session import DIR_TOKEN, PACKET_SESSION_TASK_TYPE
-from ape_review.archive import RunArchive, RunInputs, mode_root, run_archived
+from ape_review.archive import ArchiveModeError, RunArchive, RunInputs, mode_root, run_archived
 from ape_review.config import REPO_ROOT, ModelConfig, ScaffoldConfig
 from ape_review.protocols import CaseRuntime, LeanVerifier
 from ape_review.schema import Finding, PRInput, Review, StepTrace, VerifiedEdit, sha256_bytes, sha256_json
@@ -763,8 +763,12 @@ async def review_archived(pr: PRInput, inputs: RunInputs, *, archive_root: Path,
 
     if (pr.case_id, pr.patch_sha256) != (inputs.case_id, inputs.patch_sha256):
         raise ValueError(f"inputs are for {inputs.case_id}, not {pr.case_id} at this patch")
+    if inputs.mock and not mock:
+        raise ArchiveModeError("refusing mock run inputs for execute")
+    if mock:
+        inputs = inputs.model_copy(update={"mock": True})
     runs_root = mode_root(archive_root, mock=mock)
-    parent = (RunArchive.load_verified(runs_root / inputs.parent_generation_id)[1].review
+    parent = (RunArchive.load_verified(runs_root / inputs.parent_generation_id, mock=mock)[1].review
               if inputs.parent_generation_id else None)
     reviewer = build_reviewer(inputs.reviewer, inputs.effective_config)
 
@@ -774,4 +778,4 @@ async def review_archived(pr: PRInput, inputs: RunInputs, *, archive_root: Path,
                            run_dir=None if mock else runs_root / inputs.generation_id / "ape")
         return await reviewer.review(pr, ctx)
 
-    return await run_archived(runs_root, inputs, produce)
+    return await run_archived(archive_root, inputs, produce)

@@ -20,6 +20,7 @@ from ape_review.archive import (
     ArchiveError,
     ArchiveIntegrityError,
     ArchiveLocked,
+    ArchiveModeError,
     ArchiveRecord,
     RunArchive,
     RunInputs,
@@ -39,7 +40,7 @@ from ape_review.config import (
     reviewer_id,
     run_inputs,
 )
-from ape_review.schema import Finding, PRInput, Review, Target, TextProvenance, sha256_bytes
+from ape_review.schema import Finding, PRInput, Review, StepTrace, Target, TextProvenance, sha256_bytes
 
 REPO_CONFIGS = Path(__file__).resolve().parents[2] / "configs"
 
@@ -711,3 +712,16 @@ def test_run_archived_calls_once_requeues_a_failure_and_then_serves_the_seal(tmp
     assert asyncio.run(run_archived(tmp_path, _inputs(), produce)) == _review()
     assert asyncio.run(run_archived(tmp_path, _inputs(), produce)) == _review()
     assert len(calls) == 2 and (tmp_path / GEN / "failure-1.json").is_file()
+
+
+@pytest.mark.parametrize("sealed", [False, True], ids=["stranded", "sealed"])
+def test_execute_cannot_recover_a_legacy_mock(tmp_path: Path, sealed: bool) -> None:
+    inputs = _inputs()
+    mock_review = _review().model_copy(update={"trace": [StepTrace(step="review", model="mock")]})
+    _run(tmp_path, inputs, Dispatcher(lambda: mock_review))
+    if not sealed:
+        (tmp_path / GEN / ARCHIVE).unlink()  # crash between review.json and archive.json
+    before = _snapshot(tmp_path)
+    with pytest.raises(ArchiveModeError, match="refusing mock review in execute mode"):
+        asyncio.run(run_archived(tmp_path, inputs, pytest.fail))
+    assert _snapshot(tmp_path) == before
