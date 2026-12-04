@@ -1,0 +1,6 @@
+# Claude Opus 5.5 through a Claude subscription login (run under the claude_code scaffold).
+name: opus_5_5
+model_name: claude-opus-5-5
+provider: anthropic
+route: subscription
+reasoning_effort: xhigh

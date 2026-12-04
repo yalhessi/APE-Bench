@@ -26,6 +26,7 @@ if __name__ == "__main__":
                 "apea=ape.scaffolds.ape_agent.cli.main:cli_main",
                 "ape-claude=ape.scaffolds.claude_code.cli.main:cli_main",
                 "ape-codex=ape.scaffolds.codex.cli.main:cli_main",
+                "ape-review=ape_review.cli:main",
             ],
         },
     )

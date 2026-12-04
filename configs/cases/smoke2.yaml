@@ -1,0 +1,10 @@
+# Go/no-go smoke set: two small12 development PRs, so dev-exposed. 30458 is AI-authored with 4
+# agreed asks; 26185 is a quiet PR (0 asks). Both descriptions verified, both workspaces built.
+# Exported by `python -m ape_review.bench.export smoke2` into the gitignored data/ape_review_sets/.
+name: smoke2
+cases_jsonl: data/ape_review_sets/smoke2/cases.jsonl
+cases_sha256: 61649509040c5688ea55009100e949dcbc93b787ce8f3150b8765d46d2f8600a
+exposure: dev_exposed
+gold_path: data/ape_review_sets/smoke2/gold.jsonl
+strata_path: data/ape_review_sets/smoke2/strata.jsonl
+cutoffs_path: data/ape_review_sets/smoke2/cutoffs.json

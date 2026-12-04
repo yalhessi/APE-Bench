@@ -1,0 +1,15 @@
+# Claude Code with read-only built-in tools, contained to the reviewed workspace.
+name: claude_code_sub
+scaffold_type: claude_code
+tools: [Read, Grep, Glob, TodoWrite]
+contain_to_workspace: true
+permission_mode: dontAsk
+cli_version: 2.1.285
+limits:
+  max_turns: 80
+  per_case_token_cap: 1800000
+  per_case_cost_cap: 5.0
+runtime:
+  max_concurrency: 4
+  retry_attempts: 1
+  verifier_backend: cold

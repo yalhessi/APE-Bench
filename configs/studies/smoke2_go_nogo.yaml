@@ -1,0 +1,27 @@
+# Go/no-go before val_clean35: does each arm run, seal and score end to end on two PRs?
+# The ladder: the solo draft; an equal-budget reread of that draft (control); the reconciled pass
+# that surfaces compiled edits the draft dropped and asks for minimal fallbacks (treatment).
+# Both wrappers read the sealed solo draft of the same cell; it is never regenerated.
+study_id: smoke2_go_nogo
+cases: smoke2
+models: [opus_5_5]
+scaffolds: [claude_code_sub]
+samples: 1
+cutoff_policy: pr_opening
+scorer:
+  matcher_model: opus_5_5
+  matcher_scaffold: claude_code_sub
+  rubrics: [issue_v1, resolution_v1]
+  reading_budgets: [5, 10, null]
+  anchor_arm: solo
+arms:
+  - name: solo
+    reviewer: solo
+  - name: solo_reread_ctrl
+    reviewer: reconciled
+    parent_arm: solo
+    config: {ordinary_reread_control: true}
+  - name: solo_reconciled
+    reviewer: reconciled
+    parent_arm: solo
+    config: {surface_dropped_edits: true, require_minimal_fallbacks: true}

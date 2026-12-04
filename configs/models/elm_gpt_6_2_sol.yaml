@@ -1,0 +1,9 @@
+# GPT-6.2 Sol through the ELM provider on the OpenAI Responses API.
+name: elm_gpt_6_2_sol
+model_name: elm_gpt_6.2_sol
+provider: elm
+reasoning_effort: xhigh
+temperature: 1.0
+max_tokens: 32000
+openai_api: responses
+reasoning_carryover: true

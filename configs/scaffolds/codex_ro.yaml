@@ -1,0 +1,13 @@
+# Codex CLI in its read-only sandbox.
+name: codex_ro
+scaffold_type: codex
+contain_to_workspace: true
+sandbox_mode: read-only
+limits:
+  max_turns: 80
+  per_case_token_cap: 1800000
+  per_case_cost_cap: 5.0
+runtime:
+  max_concurrency: 4
+  retry_attempts: 1
+  verifier_backend: cold

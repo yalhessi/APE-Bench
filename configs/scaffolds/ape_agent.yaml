@@ -1,0 +1,13 @@
+# APE's own agent loop with workspace file tools.
+name: ape_agent
+scaffold_type: ape_agent
+tools: [file_read, file_search]
+contain_to_workspace: true
+limits:
+  max_turns: 80
+  per_case_token_cap: 1800000
+  per_case_cost_cap: 5.0
+runtime:
+  max_concurrency: 4
+  retry_attempts: 1
+  verifier_backend: cold

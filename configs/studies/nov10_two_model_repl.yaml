@@ -1,0 +1,42 @@
+# Replicate the November two-model comparison on its ten PRs and 38 asks in this harness: Opus 5.5
+# and GPT-6.2 Sol, each under Claude Code, one sample. solo; solo with the gated history search over
+# the 362 pre-2025-08-19 inline comments; the 120 frozen August conventions delivered as raw sentences
+# after selection; and the same conventions filtered and capped at the eight best-ranked.
+# Unlike November, every history search reads only that shared pre-August corpus.
+study_id: nov10_two_model_repl
+cases: nov10
+models: [opus_5_5, elm_gpt_6_2_sol]
+scaffolds: [claude_code_sub]
+samples: 1
+cutoff_policy: pr_opening
+baseline_arm: solo
+execution:
+  max_concurrency: 12
+  per_route_concurrency: {subscription: 4, provider: 8}
+  judge_concurrency: 8
+scorer:
+  matcher_model: opus_5_5
+  matcher_scaffold: claude_code_sub
+  num_readers: 2
+  rubrics: [issue_v1, resolution_v1]
+  reading_budgets: [5, 10, null]
+  anchor_arm: solo
+arms:
+  - name: solo
+    reviewer: solo
+    config: {}
+  - name: history
+    reviewer: solo
+    config: {enable_history: true}
+  - name: conventions_raw
+    reviewer: conventions
+    config:
+      catalogue_path: data/ape_review_sets/august_2025_shared/catalogue.json
+      delivery_mode: raw_sentences
+  - name: conventions_ranked
+    reviewer: conventions
+    config:
+      catalogue_path: data/ape_review_sets/august_2025_shared/catalogue.json
+      delivery_mode: ranked_cap
+      max_conventions: 8
+      drop_followed: true

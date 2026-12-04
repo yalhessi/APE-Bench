@@ -1,0 +1,12 @@
+# The 35 validation PRs no reviewer design was tuned on: the 40-PR pin minus 33057 (not in the
+# release), 35571 and 26083 (reviewed state does not build) and 36784 and 37352 (pilot-run).
+# 68 agreed asks on 30 PRs, 5 no-ask controls; 6 AI-authored PRs with 15 asks. Every PR's gold was
+# read by the two labelling readers; five were worked examples of input construction (strata.jsonl
+# records each PR's exposure). Exported by `python -m ape_review.bench.export val_clean35`.
+name: val_clean35
+cases_jsonl: data/ape_review_sets/val_clean35/cases.jsonl
+cases_sha256: 2081777b315f125252a014ef0763182bb3ad775c3f6d313710acb706a3ffae51
+exposure: unseen_validation
+gold_path: data/ape_review_sets/val_clean35/gold.jsonl
+strata_path: data/ape_review_sets/val_clean35/strata.jsonl
+cutoffs_path: data/ape_review_sets/val_clean35/cutoffs.json

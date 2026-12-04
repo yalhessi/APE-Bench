@@ -1,0 +1,15 @@
+# The November two-model replication's ten PRs (results/pr_review_v5/probes/convention-scope-2026-11-24):
+# six small12 validation PRs (27 asks) and four 2026-07..08 post-cutoff PRs (11 asks), each at the head
+# it reviewed, scored on the frozen ask lists it used (both equal to the two readers' agreement).
+# Titles withheld and only review-time-verified descriptions shown, as in November. Every PR was run
+# in November, so dev-exposed. Exported by `python -m ape_review.bench.export nov10`; the history
+# corpus by `python -m ape_review.bench.export august_2025_shared` (cut 2025-08-19T09:43:53Z, before
+# the first PR opened).
+name: nov10
+cases_jsonl: data/ape_review_sets/nov10/cases.jsonl
+cases_sha256: fd64aec2112bc55e4a761ea9d8905147f3f98f5ef2b47118590c5a4f048bc96c
+exposure: dev_exposed
+gold_path: data/ape_review_sets/nov10/gold.jsonl
+strata_path: data/ape_review_sets/nov10/strata.jsonl
+cutoffs_path: data/ape_review_sets/nov10/cutoffs.json
+history_path: data/ape_review_sets/august_2025_shared/history.jsonl

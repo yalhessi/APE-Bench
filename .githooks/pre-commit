@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+# Shared pre-commit guard for every harness (Claude Code, Codex, people).
+# Enable once per clone: git config core.hooksPath .githooks
+set -euo pipefail
+
+staged=$(git diff --cached --name-only --diff-filter=ACMR)
+[ -z "$staged" ] && exit 0
+
+if grep -q '^src/' <<<"$staged" && grep -q '^results/' <<<"$staged"; then
+  echo "pre-commit: commit src/ and results/ separately (code first, then the results it produced)." >&2
+  exit 1
+fi
+
+scripts=$(grep -E '^results/.*\.(py|sh)$' <<<"$staged" || true)
+if [ -n "$scripts" ]; then
+  echo "pre-commit: results/ holds outputs, not code. Move these into src/ape_review and run them through the CLI:" >&2
+  sed 's/^/  /' <<<"$scripts" >&2
+  exit 1
+fi
+
+net=$(git diff --cached --numstat -- '*.py' | awk '$1 != "-" { net += $1 - $2 } END { print net + 0 }')
+if [ "$net" -gt 400 ]; then
+  echo "pre-commit: warning: this commit adds $net net Python lines (over 400); consider splitting it." >&2
+fi
+exit 0

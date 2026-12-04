@@ -1,0 +1,6 @@
+# Self-hosted DeepSeek-V4.1-Flash on the local vLLM server: the zero-spend iteration tier.
+# Chat completions: ape refuses the Responses API for it (unmeasured there).
+name: local_ds41_flash
+model_name: local_deepseek_v4.1_flash
+provider: local
+reasoning_effort: high
