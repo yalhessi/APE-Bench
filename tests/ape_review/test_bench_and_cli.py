@@ -687,8 +687,8 @@ def test_cli_plan_score_and_report_end_to_end_with_a_mock_judge(fake_config, cap
     assert "not sealed" in capsys.readouterr().err  # missing archives block scoring
 
     for cell in plan["cells"]:
-        seal(fake_config / "runs", make_review(cell["case_id"], cell["generation_id"], 6))
-    assert main(["study", "plan", "s", *root]) == 0
+        seal(fake_config / "runs/.mock", make_review(cell["case_id"], cell["generation_id"], 6))
+    assert main(["study", "plan", "s", "--mock", *root]) == 0
     assert "4 cached, 0 outstanding" in capsys.readouterr().out
 
     assert main(["study", "score", "s", "--out", str(out), "--mock", *root]) == 0
@@ -764,8 +764,8 @@ def test_cli_score_resumes_after_a_failed_packet_and_report_defaults_to_the_stud
             "--studies-root", str(fake_config / "studies")]
     assert main(["study", "plan", "s", "--json", *root]) == 0
     for cell in json.loads(capsys.readouterr().out)["cells"]:
-        seal(fake_config / "runs", make_review(cell["case_id"], cell["generation_id"], 6))
-    study_dir = fake_config / "studies" / "s"
+        seal(fake_config / "runs/.mock", make_review(cell["case_id"], cell["generation_id"], 6))
+    study_dir = fake_config / "studies/.mock/s"
     assert main(["study", "report", "s", *root]) == 2
     assert "no readings at" in capsys.readouterr().err
 
@@ -794,7 +794,7 @@ def test_cli_score_resumes_after_a_failed_packet_and_report_defaults_to_the_stud
     assert calls == [None, None] and "wrote 4 readings" in capsys.readouterr().out  # only the failed packets
     assert judge_dirs == [study_dir / "judge"] * 2 and (study_dir / "judge").is_dir()
 
-    assert main(["study", "report", "s", "--format", "json", "--n-boot", "20", *root]) == 0
+    assert main(["study", "report", "s", "--mock", "--format", "json", "--n-boot", "20", *root]) == 0
     report = json.loads(capsys.readouterr().out)
     assert {p["treatment"] for p in report["paired"]} == {"reconcile"}  # baseline: the scorer's anchor arm
     assert (study_dir / "report.md").is_file() and json.loads((study_dir / "report.json").read_text()) == report

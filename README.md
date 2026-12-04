@@ -46,7 +46,7 @@ ape-review pr --case-file <cases.jsonl> --case-id <case_id> \
 
 ### 2. Run and evaluate a comparative study (benchmark)
 
-Studies live in `configs/studies/*.yaml` and seal every review under a content-addressed `generation_id` in `.ape/ape_review/runs/`.
+Studies live in `configs/studies/*.yaml` and seal every review under a content-addressed `generation_id` in `.ape/ape_review/runs/`. A mock pass uses `runs/.mock/<generation_id>/` and keeps its study files in `studies/.mock/<study_id>/`. Use `--mock` on `plan`, `run`, `status`, `score`, and `report` to follow that pass.
 
 ```bash
 ape-review study plan      <study>          # matrix, cache state, token/cost estimate, workspace readiness

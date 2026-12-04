@@ -537,7 +537,8 @@ def test_study_selection_runs_only_selection_in_mock_mode_and_reads_its_traces_b
     assert main(["study", "run", "sel", "--mock", *root]) == 0
     assert calls.count("select") == 2
     capsys.readouterr()
-    assert main(["study", "selection", "sel", "--format", "json", *root]) == 0  # now from the sealed reviews
+    assert main(["study", "selection", "sel", "--format", "json", *root,
+                 "--archive-root", str(tmp_path / "runs/.mock")]) == 0  # inspect the sealed mock reviews
     sealed = {arm["arm"]: arm for arm in json.loads(capsys.readouterr().out)["arms"]}
     assert {name: arm["sources"] for name, arm in sealed.items()} == dict.fromkeys(arms, ["mock_archive"])
     assert {name: arm["delivered"] for name, arm in sealed.items()} == {name: arm["delivered"] for name, arm in arms.items()}

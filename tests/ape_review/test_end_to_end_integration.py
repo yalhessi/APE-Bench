@@ -24,7 +24,7 @@ from ape_review.cli import DEFAULT_HOOKS, RuntimeHooks, main, mock_judge
 from ape_review.reviewers import get_reviewer_class
 from ape_review.reviewers.solo import SoloSubmission
 from ape_review.runtime import MOCK_ITEMS, REVIEW_WORKSPACE_TASK_TYPE
-from ape_review.schema import FileChange, PRInput, TextProvenance
+from ape_review.schema import FileChange, PRInput, Review, TextProvenance
 
 ROOT = Path(__file__).resolve().parents[2]
 CUTOFF = "2026-02-01T00:00:00+00:00"
@@ -87,7 +87,7 @@ def cli(root: Path, *argv: str, hooks: RuntimeHooks = DEFAULT_HOOKS) -> int:
 
 
 def sealed(root: Path) -> list[Path]:
-    return sorted(p for p in (root / "runs").iterdir() if not p.name.startswith("."))
+    return sorted(p for p in (root / "runs/.mock").iterdir() if not p.name.startswith("."))
 
 
 def test_reviewers_are_registered_on_package_import():
@@ -112,7 +112,7 @@ def test_pr_mock_seals_a_verified_review_and_serves_it_again(root, capsys):
     assert json.loads(capsys.readouterr().out)["generation_id"] == run_dir.name
     assert {p.name: p.read_bytes() for p in run_dir.iterdir()} == before and sealed(root) == [run_dir]
     assert cli(root, *argv, "--dry-run") == 0
-    assert json.loads(capsys.readouterr().out).items() >= {"generation_id": run_dir.name, "sealed": True}.items()
+    assert json.loads(capsys.readouterr().out).items() >= {"generation_id": run_dir.name, "sealed": False}.items()
 
 
 def test_study_plans_runs_scores_and_reports_end_to_end_in_mock_mode(root, capsys):
@@ -129,6 +129,7 @@ def test_study_plans_runs_scores_and_reports_end_to_end_in_mock_mode(root, capsy
     assert json.loads((study_dir / "plan.json").read_text())["outstanding_sessions"] == 9
 
     assert cli(root, "study", "run", "ladder", "--mock") == 0
+    study_dir = root / "studies/.mock/ladder"
     captured = capsys.readouterr()
     assert json.loads(captured.out) == {"ran": 9, "cached": 0, "failed": {}, "study_dir": str(study_dir)}
     assert "[9/9 done | 0 running | 0 failed |" in captured.err  # live progress, one line per event
@@ -137,7 +138,7 @@ def test_study_plans_runs_scores_and_reports_end_to_end_in_mock_mode(root, capsy
     links = sorted(p for p in (study_dir / "cells").rglob("sample_0"))
     assert len(links) == 9 and {p.resolve().name for p in links} == {c["generation_id"] for c in cells}
     for cell in cells:
-        run_dir = root / "runs" / cell["generation_id"]
+        run_dir = root / "runs/.mock" / cell["generation_id"]
         inputs, record = RunArchive.load_verified(run_dir)
         # The plan's id is the one written to inputs.json, byte for byte.
         assert json.loads((run_dir / "inputs.json").read_bytes())["generation_id"] == cell["generation_id"]
@@ -152,10 +153,12 @@ def test_study_plans_runs_scores_and_reports_end_to_end_in_mock_mode(root, capsy
             assert inputs.corpus_digests.keys() == {"catalogue_path"}
 
     assert cli(root, "study", "plan", "ladder") == 0
+    assert "9 sessions, 0 cached, 9 outstanding" in capsys.readouterr().out
+    assert cli(root, "study", "plan", "ladder", "--mock") == 0
     assert "9 sessions, 9 cached, 0 outstanding" in capsys.readouterr().out
     assert cli(root, "study", "run", "ladder", "--mock") == 0
     assert json.loads(capsys.readouterr().out)["ran"] == 0
-    assert cli(root, "study", "status", "ladder", "--json") == 0
+    assert cli(root, "study", "status", "ladder", "--mock", "--json") == 0
     status = json.loads(capsys.readouterr().out)
     assert (status["cached_sessions"], status["outstanding_sessions"], status["readings_count"]) == (9, 0, 0)
     assert status["by_model_arm"]["opus_5_5 × solo"] == {"cached": 3, "outstanding": 0}
@@ -189,7 +192,7 @@ def test_study_plans_runs_scores_and_reports_end_to_end_in_mock_mode(root, capsy
     assert "wrote 0 readings" in out and "36 were already there" in out
     assert packets == [] and readings.read_bytes() == before
 
-    assert cli(root, "study", "report", "ladder", "--format", "json", "--n-boot", "50") == 0  # baseline: the anchor
+    assert cli(root, "study", "report", "ladder", "--mock", "--format", "json", "--n-boot", "50") == 0  # baseline: the anchor
     report = json.loads(capsys.readouterr().out)
     assert json.loads((study_dir / "report.json").read_text()) == report
     assert (study_dir / "report.md").read_text().startswith("|")
@@ -204,6 +207,34 @@ def test_study_plans_runs_scores_and_reports_end_to_end_in_mock_mode(root, capsy
     assert (ai_solo["prs"], ai_solo["ask_micro_recall"], ai_solo["partial_rate"]) == (1, 0.5, 0.5)
     assert {(p["stratum"], p["treatment"]) for p in report["paired"]} == {
         (s, t) for s in ("main", "ai_enriched") for t in ("conventions", "reconciled")}
+
+
+def test_execute_dispatches_every_mocked_cell_and_score_requires_real_seals(root, monkeypatch, capsys):
+    assert cli(root, "study", "run", "ladder", "--mock") == 0
+    capsys.readouterr()
+    mock_runs = {path.name for path in sealed(root)}
+    assert len(mock_runs) == 9
+
+    dispatched = []
+
+    async def review(case, inputs, *, archive_root, mock, **kwargs):
+        assert not mock
+        dispatched.append(inputs.generation_id)
+        with RunArchive(archive_root, inputs.generation_id) as archive:
+            archive.prepare_inputs(inputs)
+            return archive.accept_review(Review(case_id=case.case_id, generation_id=inputs.generation_id)).review
+
+    hooks = RuntimeHooks(review=review, judge=lambda *args, **kwargs: pytest.fail)
+    assert cli(root, "study", "score", "ladder", "--execute", hooks=hooks) == 2
+    assert "9 generation(s) are not sealed" in capsys.readouterr().err
+    monkeypatch.setattr("ape_review.workspaces.reviewed_workspace_ready", lambda *args, **kwargs: True)
+    assert cli(root, "study", "run", "ladder", "--execute", hooks=hooks) == 0
+    assert set(dispatched) == mock_runs
+    assert cli(root, "study", "run", "ladder", "--execute", hooks=hooks) == 0
+    assert len(dispatched) == 9
+    for gid in mock_runs:
+        assert RunArchive.load_verified(root / "runs" / gid)[1].review.findings == []
+        assert len(RunArchive.load_verified(root / "runs/.mock" / gid)[1].review.findings) == MOCK_ITEMS
 
 
 class FakeLean:

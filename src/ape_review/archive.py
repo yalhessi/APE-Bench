@@ -29,6 +29,11 @@ REVIEW = "review.json"
 ARCHIVE = "archive.json"
 
 
+def mode_root(root: Path, *, mock: bool) -> Path:
+    """The artifact root for this mode. Real runs keep their historical location."""
+    return Path(root) / ".mock" if mock else Path(root)
+
+
 class ArchiveError(RuntimeError):
     """A run-directory operation was refused; nothing was written."""
 
