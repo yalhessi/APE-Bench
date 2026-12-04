@@ -104,7 +104,7 @@ class ScorerConfig(StrictModel):
     matcher_model: str
     matcher_scaffold: str
     rubrics: list[str] = Field(default_factory=lambda: ["issue_v1", "resolution_v1"])
-    reading_budgets: list[int | None] = Field(default_factory=lambda: [5, 10, None])
+    reading_budgets: list[int | None] = Field(default_factory=lambda: [None])
     #: Independent blind readings of every packet (each its own judge session and alias order);
     #: the report averages them per ask. Two, as in the November replication.
     num_readers: int = Field(default=2, gt=0)

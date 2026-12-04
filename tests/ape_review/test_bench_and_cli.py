@@ -28,6 +28,7 @@ from ape_review.bench.scorer import (
     UnscoreableReview,
     build_matching_packet,
     compute_soundness,
+    packet_signature,
     score_packet_with_runner,
     slice_review_for_budget,
     verify_scoreable_archive,
@@ -221,6 +222,19 @@ def test_quiet_pr_is_read_without_calling_the_judge():
     assert runner.calls == [] and all(r.verdicts == [] for r in readings.values())
 
 
+def test_packet_signature_groups_budgets_that_slice_the_same_findings():
+    """Two budgets share a signature iff every arm's shown slice has the same length."""
+    reviews = {"solo": make_review("c", "g-solo", 3), "treat": make_review("c", "g-treat", 7)}
+    # At budget 5, treat shows 5; at budget 10 and None, treat shows 7. solo shows 3 at every budget.
+    assert packet_signature(reviews, 5) == (("solo", 3), ("treat", 5))
+    assert packet_signature(reviews, 10) == (("solo", 3), ("treat", 7))
+    assert packet_signature(reviews, None) == packet_signature(reviews, 10)
+    assert packet_signature(reviews, None) != packet_signature(reviews, 5)
+    # Every arm under its own finding count: signatures collapse across all budgets.
+    short = {"solo": make_review("c", "g-solo", 2), "treat": make_review("c", "g-treat", 3)}
+    assert packet_signature(short, 5) == packet_signature(short, 10) == packet_signature(short, None)
+
+
 def test_verdicts_cite_a_finding_exactly_when_credited():
     with pytest.raises(ValueError):
         AskVerdict(ask_id="a", verdict="no", finding_index=1)
@@ -394,6 +408,56 @@ def test_headline_counts_reached_only_and_reports_partial_beside_it(study_readin
     assert "| partial |" in report.to_markdown()
 
 
+def test_ask_precision_counts_distinct_matched_findings_over_findings_shown(study_readings):
+    """ask-precision = distinct reached finding indices / finding_count, per reading, averaged."""
+    _, gold, strata, _ = study_readings
+    # Two readers on one case: reader 0 matches two asks to the same finding (1 distinct index),
+    # reader 1 matches two asks to two distinct findings (2 distinct indices). 4 findings shown.
+    verdicts0 = [AskVerdict(ask_id="e1/a0", verdict="reached", finding_index=1),
+                 AskVerdict(ask_id="e1/a1", verdict="reached", finding_index=1),
+                 AskVerdict(ask_id="e1/a2", verdict="no")]
+    verdicts1 = [AskVerdict(ask_id="e1/a0", verdict="reached", finding_index=1),
+                 AskVerdict(ask_id="e1/a1", verdict="reached", finding_index=3),
+                 AskVerdict(ask_id="e1/a2", verdict="partial", finding_index=2)]
+    readings = [
+        ReadingResult(reading_id="r0", generation_id="g", case_id="e1", rubric="issue_v1",
+                      reading_budget=None, reader_index=0, finding_count=4, verdicts=verdicts0),
+        ReadingResult(reading_id="r1", generation_id="g", case_id="e1", rubric="issue_v1",
+                      reading_budget=None, reader_index=1, finding_count=4, verdicts=verdicts1),
+    ]
+    report = build_report(readings, gold, strata, {"g": "arm"}, n_boot=10)
+    [row] = report.rows
+    assert row.ask_precision == pytest.approx((1 / 4 + 2 / 4) / 2)
+    assert "ask-precision" in report.to_markdown()
+
+
+def test_ask_precision_is_none_for_zero_finding_reviews(study_readings):
+    _, gold, strata, _ = study_readings
+    reading = ReadingResult(reading_id="r0", generation_id="g", case_id="e1", rubric="issue_v1",
+                            reading_budget=None, reader_index=0, finding_count=0,
+                            verdicts=[AskVerdict(ask_id=f"e1/a{i}", verdict="no") for i in range(3)])
+    report = build_report([reading], gold, strata, {"g": "arm"}, n_boot=10)
+    [row] = report.rows
+    assert row.ask_precision is None
+    assert "| – |" in report.to_markdown()
+
+
+def test_ask_precision_skips_zero_finding_readers_when_averaging(study_readings):
+    """A per-case mean skips readers that showed 0 findings so a quiet reader does not drag it."""
+    _, gold, strata, _ = study_readings
+    r0 = ReadingResult(reading_id="r0", generation_id="g", case_id="e1", rubric="issue_v1",
+                      reading_budget=None, reader_index=0, finding_count=2,
+                      verdicts=[AskVerdict(ask_id="e1/a0", verdict="reached", finding_index=1),
+                                AskVerdict(ask_id="e1/a1", verdict="no"),
+                                AskVerdict(ask_id="e1/a2", verdict="no")])
+    r1 = ReadingResult(reading_id="r1", generation_id="g", case_id="e1", rubric="issue_v1",
+                      reading_budget=None, reader_index=1, finding_count=0,
+                      verdicts=[AskVerdict(ask_id=f"e1/a{i}", verdict="no") for i in range(3)])
+    report = build_report([r0, r1], gold, strata, {"g": "arm"}, n_boot=10)
+    [row] = report.rows
+    assert row.ask_precision == pytest.approx(0.5)  # 1/2 from r0; r1 skipped as 0-finding
+
+
 def test_report_refuses_missing_gold_or_strata(study_readings):
     readings, gold, strata, arm_of = study_readings
     with pytest.raises(GoldError, match="no reference"):
@@ -554,8 +618,8 @@ def test_a_failed_parent_fails_its_wrappers_at_every_depth_without_running_them(
 def test_score_study_skips_cached_packets_streams_new_readings_and_keeps_them_when_one_fails(tmp_path):
     cases = [make_pr("c1", 1), make_pr("c2", 2)]
     plan = plan_study(make_study(samples=1), cases, generation_id_for=fake_identity, is_cached=lambda g: True)
-    for cell in plan.cells:
-        seal(tmp_path, make_review(cell.case_id, cell.generation_id, 3))
+    for cell in plan.cells:  # 6 findings so @5 and uncapped produce distinct slices (no dedup here)
+        seal(tmp_path, make_review(cell.case_id, cell.generation_id, 6))
     gold = {"c1": make_gold("c1", 2), "c2": make_gold("c2", 1, 2)}
     calls, streamed, progress = [], [], []
 
@@ -590,6 +654,59 @@ def test_score_study_skips_cached_packets_streams_new_readings_and_keeps_them_wh
     with pytest.raises(RuntimeError, match=r"1 of 4 packet\(s\) failed.*judge crashed"):
         score()
     assert len(streamed) == 6  # the three packets that succeeded, two arms each, already handed over
+
+
+def test_score_study_deduplicates_identical_sliced_packets_across_budgets(tmp_path):
+    """Budgets whose slice is identical share one judge call, and stamp their own reading_ids."""
+    cases = [make_pr("c1", 1)]
+    plan = plan_study(make_study(samples=1), cases, generation_id_for=fake_identity, is_cached=lambda g: True)
+    for cell in plan.cells:  # 3 findings per review: slices at @5, @10 and uncapped are identical
+        seal(tmp_path, make_review(cell.case_id, cell.generation_id, 3))
+    gold = {"c1": make_gold("c1", 2)}
+    calls, streamed = [], []
+
+    async def judge(payload):
+        calls.append((payload["case_id"], payload["rubric"], payload["reading_budget"]))
+        return await mock_judge(payload)
+
+    scored = asyncio.run(score_study(
+        plan, cases, gold, archive_root=tmp_path, runner=judge, rubrics=["issue_v1"],
+        reading_budgets=[5, 10, None], judge_identity={"model": "m"}, anchor="solo",
+        on_reading=lambda arm, reading: streamed.append((arm, reading))))
+
+    assert len(calls) == 1  # one judge call covers all three budgets
+    ids_by_budget = {budget: {r.reading_id for _, r in scored if r.reading_budget == budget}
+                     for budget in (5, 10, None)}
+    assert len(ids_by_budget[5]) == len(ids_by_budget[10]) == len(ids_by_budget[None]) == 2  # 2 arms
+    assert ids_by_budget[5].isdisjoint(ids_by_budget[10])
+    assert ids_by_budget[5].isdisjoint(ids_by_budget[None])
+    # Verdicts are shared across budgets, only reading_id and reading_budget differ
+    by_budget = {b: sorted((r.generation_id, [v.model_dump() for v in r.verdicts], r.finding_count)
+                           for _, r in scored if r.reading_budget == b) for b in (5, 10, None)}
+    assert by_budget[5] == by_budget[10] == by_budget[None]
+    assert len(streamed) == 6  # 2 arms × 3 budgets, all new readings streamed
+
+
+def test_score_study_shares_a_judge_call_across_budgets_but_still_calls_the_judge_per_rubric(tmp_path):
+    """Different rubrics never share a judge call; only budgets with identical slices do."""
+    cases = [make_pr("c1", 1)]
+    plan = plan_study(make_study(samples=1), cases, generation_id_for=fake_identity, is_cached=lambda g: True)
+    for cell in plan.cells:
+        seal(tmp_path, make_review(cell.case_id, cell.generation_id, 2))
+    gold = {"c1": make_gold("c1", 1)}
+    calls = []
+
+    async def judge(payload):
+        calls.append((payload["rubric"], payload["reading_budget"]))
+        return await mock_judge(payload)
+
+    asyncio.run(score_study(
+        plan, cases, gold, archive_root=tmp_path, runner=judge, rubrics=["issue_v1", "resolution_v1"],
+        reading_budgets=[5, None], judge_identity={"model": "m"}, anchor="solo"))
+
+    rubrics_called = {c[0] for c in calls}
+    assert rubrics_called == {"issue_v1", "resolution_v1"}  # one call per rubric, budgets deduped
+    assert len(calls) == 2
 
 
 # --- CLI ---------------------------------------------------------------------------------------

@@ -121,7 +121,7 @@ def test_case_set_and_study_load_by_name(tmp_path: Path) -> None:
     cases = load_case_set("val", configs_root=tmp_path)
     assert cases.cases_jsonl == Path("data/val.jsonl") and cases.exposure == "sealed_test"
     study = load_study("s", configs_root=tmp_path)
-    assert study.scorer is not None and study.scorer.reading_budgets == [5, 10, None]
+    assert study.scorer is not None and study.scorer.reading_budgets == [None]
     assert study.arms[1].parent_arm == "solo"
 
 
@@ -694,6 +694,62 @@ def test_a_case_set_corpus_enters_the_identity_only_when_its_search_tool_is_on(t
     assert on.generation_id != gid({"enable_history": True}, None).generation_id
     corpus.write_text('{"a": 2}\n')
     assert gid({"enable_history": True}, {"history_search": corpus}).generation_id != on.generation_id
+
+
+# --- Uncapped scorer default and v2 rubric registration ----------------------------------------
+
+
+def test_scorer_default_reading_budget_is_uncapped_only() -> None:
+    from ape_review.config import ScorerConfig
+
+    cfg = ScorerConfig(matcher_model="m", matcher_scaffold="s")
+    assert cfg.reading_budgets == [None]
+
+
+def test_historical_nov10_study_yamls_still_pin_the_three_budgets() -> None:
+    """The nov10 studies are historical and their sealed readings pin the old budget list."""
+    for name in ("nov10_two_model_repl", "nov10_four_arm_oracle"):
+        study = load_study(name, configs_root=REPO_CONFIGS)
+        assert study.scorer is not None
+        assert study.scorer.reading_budgets == [5, 10, None]
+        assert study.scorer.rubrics == ["issue_v1", "resolution_v1"]
+
+
+def test_v2_rubric_prompt_files_exist_and_are_discoverable_by_the_cli_convention() -> None:
+    """Rubrics map to `prompts/match_<rubric>.md`; v2 prompts must be discoverable there."""
+    from ape_review.runtime import load_prompt
+
+    v1_issue = load_prompt("prompts/match_issue_v1.md")
+    v1_res = load_prompt("prompts/match_resolution_v1.md")
+    v2_issue = load_prompt("prompts/match_issue_v2.md")
+    v2_res = load_prompt("prompts/match_resolution_v2.md")
+    # v1 is untouched; v2 is different (new rubric, new matcher)
+    assert v1_issue and v1_res and v2_issue and v2_res
+    assert v1_issue != v2_issue and v1_res != v2_res
+    # v2 pins the two edge cases explicitly
+    assert "Alternative proof golf" in v2_res and "Subsumed local edit" in v2_res
+    assert "Subsumed local edit" in v2_issue and "verbosity" in v2_issue.lower()
+
+
+def test_v1_reading_id_is_stable_and_v2_rubric_does_not_collide() -> None:
+    """Pinned: a v1 reading id with fixed inputs never drifts; v2 rubric is distinct."""
+    base = {"generation_id": "gen-fixed", "reference_sha256": "ref-fixed", "reading_budget": None,
+            "judge_identity": {"model": "opus_5_5", "scaffold": "claude_code_sub", "mock": False, "reader_index": 0,
+                               "prompts": {"issue_v1": "digest-i1", "resolution_v1": "digest-r1"}}}
+    assert reading_id(rubric_id="issue_v1", **base) == (
+        "5774cdcc68d366abe5def3d74fbb00919ff339fd8442651516db213046271caa")
+    assert reading_id(rubric_id="resolution_v1", **base) == (
+        "7f06e46a0f676f600be2da1e77845637256f212131d36db21297101147986693")
+    assert reading_id(rubric_id="issue_v2", **base) != reading_id(rubric_id="issue_v1", **base)
+    assert reading_id(rubric_id="resolution_v2", **base) != reading_id(rubric_id="resolution_v1", **base)
+
+
+def test_nov10_generation_id_is_stable_across_scorer_changes() -> None:
+    """generation_id is independent of any scorer setting; its hash never drifts."""
+    gid = generation_id(reviewer_id="rev-fixed", case_id="mathlib4#1@abc", patch_sha256="p-fixed",
+                        workspace_key="", pr_text_sha256="t-fixed", cutoff_at="2026-01-01T00:00:00Z",
+                        corpus_digests={}, parent_generation_id=None, sample_index=0)
+    assert gid == "2402a2b46f1bd5033123c1d692801f7535efd836418ba065c83302367ef12482"
 
 
 def test_run_archived_calls_once_requeues_a_failure_and_then_serves_the_seal(tmp_path: Path) -> None:

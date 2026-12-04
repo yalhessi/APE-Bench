@@ -174,6 +174,17 @@ def expected_reading_id(*, generation_id: str, gold: GoldReference, rubric: str,
                        reading_budget=reading_budget, judge_identity={**judge_identity, "reader_index": reader_index})
 
 
+def packet_signature(reviews: Mapping[str, Review], reading_budget: int | None) -> tuple[tuple[str, int], ...]:
+    """The shape a packet would take at `reading_budget`: `(slot, findings shown)` for each slot.
+
+    Two budgets share a signature when every arm's slice is the same length, so the judge would
+    see byte-for-byte identical findings and need not be called twice.
+    """
+    return tuple((slot, len(review.findings) if reading_budget is None
+                  else min(reading_budget, len(review.findings)))
+                 for slot, review in sorted(reviews.items()))
+
+
 # --- Packets -----------------------------------------------------------------------------------
 
 
