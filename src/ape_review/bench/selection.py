@@ -39,7 +39,7 @@ from pydantic import Field
 from ape_review.archive import RunArchive
 from ape_review.bench.study import StudyPlanCell
 from ape_review.reviewers.conventions import selection_for_case
-from ape_review.schema import Review, StrictModel
+from ape_review.schema import StrictModel
 
 #: The cut-offs `recall@k` is reported at.
 RANK_CUTOFFS = (5, 8)
@@ -85,11 +85,6 @@ def has_selection(intermediate: Sequence[Mapping[str, Any]]) -> bool:
     return any(record.get("step") == "select" for record in intermediate)
 
 
-def is_mock_review(review: Review) -> bool:
-    """Every step of the review was answered by the mock (a `--mock` run sealed it)."""
-    return bool(review.trace) and all(step.model == "mock" for step in review.trace)
-
-
 def selection_trace(cell: StudyPlanCell, *, pr_number: int | None, effective_config: Mapping[str, Any],
                     intermediate: Sequence[Mapping[str, Any]], source: TraceSource,
                     steps: Sequence[Mapping[str, Any]] = ()) -> SelectionTrace:
@@ -122,7 +117,7 @@ def archived_traces(cells: Iterable[StudyPlanCell], archive_root: Path, *,
         if review is None or not has_selection(review.intermediate):
             continue
         traces.append(selection_trace(cell, pr_number=pr_of.get(cell.case_id),
-                                      source="mock_archive" if is_mock_review(review) else "archive",
+                                      source="mock_archive" if inputs.is_mock_review(review) else "archive",
                                       effective_config=inputs.effective_config, intermediate=review.intermediate))
     return traces, unsealed
 

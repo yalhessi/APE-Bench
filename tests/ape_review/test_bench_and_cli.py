@@ -75,7 +75,7 @@ def make_gold(case_id: str, n_asks: int, pr_number: int = 1) -> GoldReference:
                          asks=[MaintainerAsk(ask_id=f"{case_id}/a{i}", text=f"ask {i}") for i in range(n_asks)])
 
 
-def seal(root: Path, review: Review) -> Path:
+def seal(root: Path, review: Review, *, mock: bool = False) -> Path:
     """A run directory in the archive's on-disk contract (inputs, review, sealed digests)."""
     run_dir = root / review.generation_id
     run_dir.mkdir(parents=True)
@@ -84,6 +84,8 @@ def seal(root: Path, review: Review) -> Path:
               "cutoff_at": None, "prompts": {}, "tool_schemas": {}, "corpus_digests": {},
               "parent_generation_id": None, "effective_config": {}, "models": {}, "scaffolds": {},
               "sample_index": 0}
+    if mock:
+        inputs["mock"] = True
     (run_dir / "inputs.json").write_text(json.dumps(inputs))
     (run_dir / "review.json").write_text(review.model_dump_json())
     record = {"generation_id": review.generation_id, "status": "accepted", "error": None, "retryable": False,
@@ -907,8 +909,8 @@ def test_cli_plan_score_and_report_end_to_end_with_a_mock_judge(fake_config, cap
     assert "not sealed" in capsys.readouterr().err  # missing archives block scoring
 
     for cell in plan["cells"]:
-        seal(fake_config / "runs", make_review(cell["case_id"], cell["generation_id"], 6))
-    assert main(["study", "plan", "s", *root]) == 0
+        seal(fake_config / "runs/.mock", make_review(cell["case_id"], cell["generation_id"], 6), mock=True)
+    assert main(["study", "plan", "s", "--mock", *root]) == 0
     assert "4 cached, 0 outstanding" in capsys.readouterr().out
 
     assert main(["study", "score", "s", "--out", str(out), "--mock", *root]) == 0
@@ -926,6 +928,26 @@ def test_cli_plan_score_and_report_end_to_end_with_a_mock_judge(fake_config, cap
     assert (solo_at_5["ask_micro_recall"], solo_at_5["partial_rate"]) == (0.5, 0.5)  # the mock judge's pattern
     assert (solo_at_5["quiet_prs"], solo_at_5["quiet_burden"]) == (1, 5.0)
     assert {p["treatment"] for p in report["paired"]} == {"reconcile"}
+
+
+@pytest.mark.parametrize("legacy", [False, True], ids=["marked-traceless", "legacy-trace"])
+def test_real_plan_run_and_score_refuse_a_misplaced_mock_seal(fake_config, capsys, legacy):
+    root = ["--configs-root", str(fake_config), "--archive-root", str(fake_config / "runs"),
+            "--studies-root", str(fake_config / "studies")]
+    assert main(["study", "plan", "s", "--json", *root]) == 0
+    cell = json.loads(capsys.readouterr().out)["cells"][0]
+    review = Review(case_id=cell["case_id"], generation_id=cell["generation_id"],
+                    trace=[StepTrace(step="review", model="mock")] if legacy else [])
+    path = seal(fake_config / "runs", review, mock=not legacy)
+    before = {p.name: p.read_bytes() for p in path.iterdir()}
+    assert main(["study", "status", "s", "--json", *root]) == 0
+    assert json.loads(capsys.readouterr().out)["cached_sessions"] == 0
+    hooks = RuntimeHooks(review=pytest.fail, judge=pytest.fail)
+    for command in ("run", "score"):
+        assert main(["study", command, "s", "--execute", *root], hooks=hooks) == 1
+        error = capsys.readouterr().err
+        assert "refusing mock review in execute mode" in error and str(path) in error
+    assert before == {p.name: p.read_bytes() for p in path.iterdir()}
 
 
 def test_cli_plan_reports_workspaces_and_run_refuses_execute_without_one(fake_config, capsys):
@@ -984,8 +1006,8 @@ def test_cli_score_resumes_after_a_failed_packet_and_report_defaults_to_the_stud
             "--studies-root", str(fake_config / "studies")]
     assert main(["study", "plan", "s", "--json", *root]) == 0
     for cell in json.loads(capsys.readouterr().out)["cells"]:
-        seal(fake_config / "runs", make_review(cell["case_id"], cell["generation_id"], 6))
-    study_dir = fake_config / "studies" / "s"
+        seal(fake_config / "runs/.mock", make_review(cell["case_id"], cell["generation_id"], 6), mock=True)
+    study_dir = fake_config / "studies/.mock/s"
     assert main(["study", "report", "s", *root]) == 2
     assert "no readings at" in capsys.readouterr().err
 
@@ -1014,7 +1036,7 @@ def test_cli_score_resumes_after_a_failed_packet_and_report_defaults_to_the_stud
     assert calls == [None, None] and "wrote 4 readings" in capsys.readouterr().out  # only the failed packets
     assert judge_dirs == [study_dir / "judge"] * 2 and (study_dir / "judge").is_dir()
 
-    assert main(["study", "report", "s", "--format", "json", "--n-boot", "20", *root]) == 0
+    assert main(["study", "report", "s", "--mock", "--format", "json", "--n-boot", "20", *root]) == 0
     report = json.loads(capsys.readouterr().out)
     assert {p["treatment"] for p in report["paired"]} == {"reconcile"}  # baseline: the scorer's anchor arm
     assert (study_dir / "report.md").is_file() and json.loads((study_dir / "report.json").read_text()) == report

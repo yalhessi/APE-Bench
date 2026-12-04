@@ -44,9 +44,9 @@ why the choice changed; keep an unresolved explanation in its investigation, ope
 # Each pass: the same commands, different configs.
 ape-review study plan   <study>          # matrix, cache state, estimate, pool, workspace blockers
 ape-review study run    <study> --mock   # zero-spend pass through the real path
-ape-review study status <study>          # cached and outstanding by model × arm, readings, report
+ape-review study status <study> --mock   # cached and outstanding by model × arm, readings, report
 ape-review study score  <study> --mock   # resumes: packets already read are skipped
-ape-review study report <study>          # against the study's baseline_arm
+ape-review study report <study> --mock   # against the study's baseline_arm
 ape-review pr --case-file cases.jsonl --case-id <id> --reviewer solo --model <m> --scaffold <s> --mock
 ```
 

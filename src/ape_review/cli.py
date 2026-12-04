@@ -3,11 +3,11 @@
     ape-review pr (--case-file F [--case-id ID] | --repo R --base B --head H)
                   --reviewer solo --model M --scaffold S [--cutoff ISO] [--parent GENERATION_ID]
                   (--dry-run | --mock | --execute)
-    ape-review study plan   STUDY [--cutoffs F] [--json]
-    ape-review study status STUDY [--json]
+    ape-review study plan   STUDY [--cutoffs F] [--mock] [--json]
+    ape-review study status STUDY [--mock] [--json]
     ape-review study run    STUDY (--mock | --execute) [--max-concurrency N]
     ape-review study score  STUDY (--mock | --execute) [--out READINGS.jsonl] [--max-concurrency N]
-    ape-review study report STUDY [--readings READINGS.jsonl] [--baseline ARM] [--format md|json] [--out F]
+    ape-review study report STUDY [--mock] [--readings READINGS.jsonl] [--baseline ARM] [--format md|json] [--out F]
     ape-review study selection STUDY [--key KEY.json] [--format md|json] [--run (--mock | --execute)]
 
 Spending is opt-in: `pr`, `study run` and `study score` need `--execute`, or `--mock` for a
@@ -18,11 +18,13 @@ selection key. With `--run` it runs only the convention arms' selection (select,
 where the arm has one; never the review step or the judge) and needs `--mock` or `--execute`. Exit status 2 is a usage
 error, 1 a refused or failed run.
 
-Every review is sealed under `--archive-root/<generation_id>/` (`inputs.json`, `review.json`,
+Real reviews are sealed under `--archive-root/<generation_id>/`, mock reviews under
+`--archive-root/.mock/<generation_id>/` (`inputs.json`, `review.json`,
 `archive.json`), whose id `config.run_inputs` computes for planning, caching and running alike; a
 sealed generation is never run again.
 
-A study owns `--studies-root/<study_id>/` (`bench.study_dir`): its resolved configs, plan, live
+A study owns `--studies-root/<study_id>/` (under `.mock/` for a mock run or score). It holds
+the resolved configs, plan, live
 status, `cells/` links to its sealed runs, judge traces, `readings.jsonl` (appended as packets
 are read, so `score` resumes) and `report.md`/`report.json`. `run` and `score` size their pools
 from the study's `execution:` block; `--max-concurrency` overrides the global cap.
@@ -45,7 +47,7 @@ from importlib import import_module
 from pathlib import Path
 from typing import Any
 
-from ape_review.archive import ArchiveError, RunArchive, RunInputs
+from ape_review.archive import ArchiveError, RunArchive, RunInputs, mode_root
 from ape_review.runtime import LocalRuntime, case_runtime, load_prompt, review_archived, scaffold_config
 from ape_review.schema import FileChange, PRInput, Review, TextProvenance, sha256_bytes
 
@@ -141,14 +143,16 @@ def _workspace_ready(args: argparse.Namespace) -> Callable[[PRInput], bool]:
     return lambda case: reviewed_workspace_ready(case, workspaces_root=args.workspaces_root)
 
 
-def _plan(args: argparse.Namespace, study: Any, case_set: Any, cases: list[PRInput]) -> Any:
+def _plan(args: argparse.Namespace, study: Any, case_set: Any, cases: list[PRInput], *,
+          refuse_mismatch: bool = False) -> Any:
     from ape_review.bench.study import archived_in, plan_study
 
     path = args.cutoffs or case_set.cutoffs_path
     cutoffs = json.loads(Path(path).read_text(encoding="utf-8")) if path else None
     corpora = case_set.corpora()
+    is_cached = archived_in(args.runs_root, mock=args.mock, refuse_mismatch=refuse_mismatch)
     return plan_study(
-        study, cases, cutoffs=cutoffs, is_cached=archived_in(args.archive_root),
+        study, cases, cutoffs=cutoffs, is_cached=is_cached,
         generation_id_for=lambda **cell: arm_inputs(args.configs_root, corpora=corpora, **cell).generation_id,
         workspace_ready=_workspace_ready(args))
 
@@ -156,7 +160,9 @@ def _plan(args: argparse.Namespace, study: Any, case_set: Any, cases: list[PRInp
 def _study_dir(args: argparse.Namespace, study: Any) -> Any:
     from ape_review.bench.study_dir import StudyDir
 
-    return StudyDir(args.studies_root, study.study_id)
+    # Selection-only runs already keep their traces and scorecards in per-mode directories.
+    mock = args.mock and args.study_command != "selection"
+    return StudyDir(mode_root(args.studies_root, mock=mock), study.study_id)
 
 
 def _record_plan(args: argparse.Namespace, study: Any, case_set: Any, plan: Any) -> Any:
@@ -164,8 +170,8 @@ def _record_plan(args: argparse.Namespace, study: Any, case_set: Any, plan: Any)
     study_dir = _study_dir(args, study)
     study_dir.write_manifest(study, case_set)
     study_dir.write_plan(plan)
-    study_dir.sync_links(plan, args.archive_root)
-    study_dir.write_status(study_dir.status(plan, args.archive_root))
+    study_dir.sync_links(plan, args.runs_root)
+    study_dir.write_status(study_dir.status(plan, args.runs_root))
     return study_dir
 
 
@@ -260,13 +266,18 @@ def cmd_pr(args: argparse.Namespace, hooks: RuntimeHooks) -> int:
         reviewer=args.reviewer, reviewer_config=json.loads(args.reviewer_config or "{}"), model=args.model,
         scaffold=args.scaffold, case=pr, configs_root=args.configs_root, cutoff_at=args.cutoff,
         parent_generation_id=args.parent)
-    run_dir = args.archive_root / inputs.generation_id
+    run_dir = args.runs_root / inputs.generation_id
     if args.dry_run:
+        try:
+            RunArchive.load_verified(run_dir, mock=False)
+            sealed = True
+        except ArchiveError:
+            sealed = False
         print(json.dumps({"generation_id": inputs.generation_id, "case_id": pr.case_id,
                           "patch_sha256": pr.patch_sha256, "changed_files": len(pr.changed_files),
                           "reviewer": args.reviewer, "reviewer_config": inputs.effective_config,
                           "model": args.model, "scaffold": args.scaffold,
-                          "sealed": (run_dir / "archive.json").is_file()}, indent=2))
+                          "sealed": sealed}, indent=2))
         return 0
     try:
         review = asyncio.run(hooks.review(pr, inputs, archive_root=args.archive_root, mock=args.mock,
@@ -335,7 +346,7 @@ def cmd_run(args: argparse.Namespace, hooks: RuntimeHooks) -> int:
     from ape_review.bench.study import run_study
 
     study, case_set, cases = _load_study(args)
-    plan = _plan(args, study, case_set, cases)
+    plan = _plan(args, study, case_set, cases, refuse_mismatch=True)
     if args.execute and (problems := _execute_blockers(study, case_set, cases, plan)):
         raise CliError("refusing --execute: " + "; ".join(problems))
     case_of, arm_of = {c.case_id: c for c in cases}, {a.name: a for a in study.arms}
@@ -368,8 +379,8 @@ def cmd_run(args: argparse.Namespace, hooks: RuntimeHooks) -> int:
                 counts["done"] += 1
             else:
                 failed[cell.generation_id] = str(payload)
-            study_dir.link_cell(cell, args.archive_root)  # a recorded failure has an archive.json too
-        study_dir.write_status(study_dir.status(plan, args.archive_root, running=counts["running"],
+            study_dir.link_cell(cell, args.runs_root)  # a recorded failure has an archive.json too
+        study_dir.write_status(study_dir.status(plan, args.runs_root, running=counts["running"],
                                                 done=counts["done"], failed_cells=failed,
                                                 readings_count=readings_count))
         progress.line(f"{counts['done']}/{plan.outstanding_sessions} done | {counts['running']} running | "
@@ -382,7 +393,7 @@ def cmd_run(args: argparse.Namespace, hooks: RuntimeHooks) -> int:
     finally:
         _close_lean_servers()
     failed = {gid: str(r) for gid, r in results.items() if isinstance(r, BaseException)}
-    study_dir.write_status(study_dir.status(plan, args.archive_root, done=len(results) - len(failed),
+    study_dir.write_status(study_dir.status(plan, args.runs_root, done=len(results) - len(failed),
                                             failed_cells=failed, readings_count=readings_count))
     print(json.dumps({"ran": len(results), "cached": plan.cached_sessions, "failed": failed,
                       "study_dir": str(study_dir.path)}, indent=2))
@@ -431,7 +442,7 @@ def cmd_score(args: argparse.Namespace, hooks: RuntimeHooks) -> int:
     if scorer is None or case_set.gold_path is None:
         raise CliError(f"{study.study_id}: scoring needs a scorer block and the case set's gold_path")
     gold = load_gold_references(case_set.gold_path)
-    plan = _plan(args, study, case_set, cases)
+    plan = _plan(args, study, case_set, cases, refuse_mismatch=True)
     study_dir = _study_dir(args, study)
     out = args.out or study_dir.readings_path
     existing = study_dir.load_readings(out)
@@ -452,7 +463,7 @@ def cmd_score(args: argparse.Namespace, hooks: RuntimeHooks) -> int:
 
     try:
         scored = asyncio.run(score_study(
-            plan, cases, gold, archive_root=args.archive_root, runner=runner, rubrics=scorer.rubrics,
+            plan, cases, gold, archive_root=args.runs_root, mock=args.mock, runner=runner, rubrics=scorer.rubrics,
             reading_budgets=scorer.reading_budgets, single_review=scorer.single_review, anchor=scorer.anchor_arm,
             judge_identity={"model": scorer.matcher_model, "scaffold": scorer.matcher_scaffold, "mock": args.mock,
                             "prompts": {rubric: sha256_bytes(load_prompt(f"prompts/match_{rubric}.md").encode("utf-8"))
@@ -465,7 +476,7 @@ def cmd_score(args: argparse.Namespace, hooks: RuntimeHooks) -> int:
               file=sys.stderr)
         return 1
     finally:
-        study_dir.write_status(study_dir.status(plan, args.archive_root))
+        study_dir.write_status(study_dir.status(plan, args.runs_root))
     print(f"wrote {len(written)} readings to {out}; {len(scored) - len(written)} were already there")
     return 0
 
@@ -559,7 +570,7 @@ def cmd_selection(args: argparse.Namespace, hooks: RuntimeHooks) -> int:
 
     if not args.run:
         source = "archive"
-        traces, unsealed = archived_traces(cells, args.archive_root, pr_of=pr_of)
+        traces, unsealed = archived_traces(cells, args.runs_root, pr_of=pr_of)
         missing = [label(cell) for cell in unsealed]
     else:
         source = "mock" if args.mock else "run"
@@ -570,7 +581,7 @@ def cmd_selection(args: argparse.Namespace, hooks: RuntimeHooks) -> int:
                     cell, pr_number=pr_of.get(cell.case_id), source=source))
                 continue
             if args.execute and cell.already_cached:  # its sealed review already recorded the selection
-                sealed = archived_traces([cell], args.archive_root, pr_of=pr_of)[0]
+                sealed = archived_traces([cell], args.runs_root, pr_of=pr_of)[0]
                 if sealed and sealed[0].source == "archive":  # never a review the mock sealed
                     traces += sealed
                     continue
@@ -594,7 +605,7 @@ def cmd_selection(args: argparse.Namespace, hooks: RuntimeHooks) -> int:
             parent = None
             if cell.parent_generation_id is not None:  # the sealed parent, as review_archived reads it
                 try:
-                    parent = RunArchive.load_verified(args.archive_root / cell.parent_generation_id)[1].review
+                    parent = RunArchive.load_verified(args.runs_root / cell.parent_generation_id, mock=args.mock)[1].review
                 except Exception:  # a selection never reads its parent; an unsealed one is not needed
                     parent = None
             ctx = case_runtime(case_of[cell.case_id], inputs, archive_root=args.archive_root, mock=args.mock,
@@ -691,6 +702,8 @@ def build_parser() -> argparse.ArgumentParser:
         sub.add_argument("--seed", type=int, default=0)
         if spends:
             _spend_flags(sub)
+        elif name != "selection":
+            sub.add_argument("--mock", action="store_true", help="inspect the study's mock artifacts")
         sub.set_defaults(handler=handler)
     study.choices["plan"].add_argument("--json", action="store_true")
     study.choices["status"].add_argument("--json", action="store_true")
@@ -714,6 +727,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: Sequence[str] | None = None, *, hooks: RuntimeHooks = DEFAULT_HOOKS) -> int:
     args = build_parser().parse_args(argv)
+    args.runs_root = mode_root(args.archive_root, mock=args.mock)
     try:
         return args.handler(args, hooks)
     except (CliError, ValueError, KeyError, FileNotFoundError) as exc:

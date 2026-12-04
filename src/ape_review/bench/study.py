@@ -19,6 +19,7 @@ from typing import Any, Protocol
 
 from pydantic import Field
 
+from ape_review.archive import ArchiveModeError
 from ape_review.bench.gold import GoldReference, require_references
 from ape_review.bench.scorer import (
     JudgeRunner,
@@ -118,12 +119,16 @@ def arm_order(arms: Sequence[Any]) -> list[Any]:
     return ordered
 
 
-def archived_in(archive_root: Path) -> Callable[[str], bool]:
+def archived_in(archive_root: Path, *, mock: bool = False, refuse_mismatch: bool = False) -> Callable[[str], bool]:
     """`is_cached` for a run archive: a generation counts only once it is sealed and accepted."""
 
     def is_cached(generation_id: str) -> bool:
         try:
-            verify_scoreable_archive(Path(archive_root) / generation_id)
+            verify_scoreable_archive(Path(archive_root) / generation_id, mock=mock)
+        except ArchiveModeError:
+            if refuse_mismatch:
+                raise
+            return False
         except UnscoreableReview:
             return False
         return True
@@ -316,6 +321,7 @@ async def score_study(
     rubrics: Sequence[str],
     reading_budgets: Sequence[int | None],
     judge_identity: dict[str, Any],
+    mock: bool = False,
     single_review: bool = False,
     anchor: str | None = None,
     seed: int = 0,
@@ -355,7 +361,7 @@ async def score_study(
     packets: dict[tuple, dict[str, Review]] = defaultdict(dict)
     for cell in plan.cells:
         key = (cell.model, cell.scaffold, cell.case_id, cell.sample_index, cell.arm if single_review else "")
-        packets[key][cell.arm] = verify_scoreable_archive(Path(archive_root) / cell.generation_id)
+        packets[key][cell.arm] = verify_scoreable_archive(Path(archive_root) / cell.generation_id, mock=mock)
 
     existing = dict(existing_readings or {})
     jobs = [(key[2], reviews, rubric, budget, reader) for key, reviews in packets.items() for rubric in rubrics

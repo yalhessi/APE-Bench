@@ -49,7 +49,7 @@ from ape.tasks.base import (
 from ape.tasks.lean_tasks.base import BaseLeanTask
 from ape.tasks.models import WorkspaceInfo
 from ape.tasks.packet_session import DIR_TOKEN, PACKET_SESSION_TASK_TYPE
-from ape_review.archive import RunArchive, RunInputs, run_archived
+from ape_review.archive import ArchiveModeError, RunArchive, RunInputs, mode_root, run_archived
 from ape_review.config import REPO_ROOT, ModelConfig, ScaffoldConfig
 from ape_review.protocols import CaseRuntime, LeanVerifier
 from ape_review.schema import Finding, PRInput, Review, StepTrace, VerifiedEdit, sha256_bytes, sha256_json
@@ -751,7 +751,7 @@ def case_runtime(pr: PRInput, inputs: RunInputs, *, archive_root: Path, mock: bo
 async def review_archived(pr: PRInput, inputs: RunInputs, *, archive_root: Path, mock: bool,
                           workspaces_root: Path | None = None,
                           corpora: Mapping[str, Path] | None = None) -> Review:
-    """Run `inputs.reviewer` on `pr` and seal the review under `<archive_root>/<generation_id>/`.
+    """Run `inputs.reviewer` on `pr` and seal the review in its mode’s archive directory.
 
     A sealed generation is returned without a model call. A wrapper arm's parent is the sealed,
     digest-checked review `inputs.parent_generation_id` names, never a regenerated one. `mock`
@@ -763,15 +763,19 @@ async def review_archived(pr: PRInput, inputs: RunInputs, *, archive_root: Path,
 
     if (pr.case_id, pr.patch_sha256) != (inputs.case_id, inputs.patch_sha256):
         raise ValueError(f"inputs are for {inputs.case_id}, not {pr.case_id} at this patch")
-    archive_root = Path(archive_root)
-    parent = (RunArchive.load_verified(archive_root / inputs.parent_generation_id)[1].review
+    if inputs.mock and not mock:
+        raise ArchiveModeError("refusing mock run inputs for execute")
+    if mock:
+        inputs = inputs.model_copy(update={"mock": True})
+    runs_root = mode_root(archive_root, mock=mock)
+    parent = (RunArchive.load_verified(runs_root / inputs.parent_generation_id, mock=mock)[1].review
               if inputs.parent_generation_id else None)
     reviewer = build_reviewer(inputs.reviewer, inputs.effective_config)
 
     async def produce() -> Review:
         ctx = case_runtime(pr, inputs, archive_root=archive_root, mock=mock, workspaces_root=workspaces_root,
                            corpora=corpora, parent_review=parent,
-                           run_dir=None if mock else archive_root / inputs.generation_id / "ape")
+                           run_dir=None if mock else runs_root / inputs.generation_id / "ape")
         return await reviewer.review(pr, ctx)
 
     return await run_archived(archive_root, inputs, produce)
