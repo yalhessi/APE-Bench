@@ -1,6 +1,7 @@
 # A `sorry` edit reads as compiled in module-system files (Lean v4.27–v4.29 eras)
 
-**Status** — open; observed 2026-12-03 by the server-backend parity run; nothing changed in `src/`
+**Status** — closed 2026-12-04 by #18 (candidate (a)); regression tests cover both backends in
+`tests/ape_review/test_verifier_and_tools.py` and `tests/ape_review/test_verifier_server.py`
 **Cost** — code only; no spend
 **Motivating example** — `results/pr_review_v5/probes/lean-server-parity-2026-12-03/run1_parity.jsonl`:
 a theorem's proof replaced by `sorry` in `Mathlib/Analysis/SpecialFunctions/Complex/Arctan.lean`

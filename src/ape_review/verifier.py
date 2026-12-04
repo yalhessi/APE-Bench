@@ -334,6 +334,10 @@ TIMEOUT_EXIT_CODE = -15
 MAX_MESSAGES = 20
 
 _AXIOMS_RE = re.compile(r"'(?P<name>.+?)' depends on axioms: \[(?P<axioms>[^\]]*)\]")
+#: Lean v4.27-v4.29 refuses `#print axioms` in `module` files (v4.34 lifted it).
+_MODULE_AXIOM_REFUSAL_RE = re.compile(r"cannot use `#print axioms` in a `module`")
+#: The `sorry` axiom's native warning; Lean switched from `'sorry'` to `` `sorry` `` mid-2025.
+_DECLARATION_USES_SORRY_RE = re.compile(r"declaration uses [`']sorry[`']")
 _HEADER_ITEM_RE = re.compile(  # trivia, `module`/`prelude`, or one import; block comments do not nest here
     r"\s+|--[^\n]*|/-.*?-/|(?:module|prelude)\b"
     r"|(?:public\s+|private\s+)?(?:meta\s+)?import\s+(?:all\s+)?(?P<module>\S+)", re.S)
@@ -589,7 +593,7 @@ class ColdLeanVerifier:
         if not declarations:
             return await self._compile(code, options)
         text, last = with_axiom_checks(code, declarations)
-        return settle_axiom_checks(await self._compile(text, options), last)
+        return settle_axiom_checks(await self._compile(text, options), last, declarations)
 
     def seed_baseline(self, rel_path: str, baseline: Diagnostics) -> None:
         """Record an already-computed baseline for `rel_path` without overwriting a cached one."""
@@ -747,20 +751,29 @@ def with_axiom_checks(code: str, declarations: Sequence[str]) -> tuple[str, int]
     return f"{code.rstrip()}\n\n{checks}\n", code.count("\n") + 1
 
 
-def settle_axiom_checks(diagnostics: Diagnostics, last: int) -> Diagnostics:
+def settle_axiom_checks(diagnostics: Diagnostics, last: int,
+                        declarations: Sequence[str] = ()) -> Diagnostics:
     """Attribute errors on lines past `last` (the appended checks) to the check, not the code.
 
     Dropped when the code has errors of its own (they are its echo), otherwise kept as a
-    warning that the check failed.
+    warning that the check failed. When Lean's module-system refuses `#print axioms`
+    (v4.27-v4.29 `module` files) and the file reports `declaration uses sorry`, synthesize a
+    sorryAx axioms line for each checked declaration so `forbidden_axioms` still catches the
+    `sorry`; without it the edit would read as `compiled`.
     """
 
     own = [m for m in diagnostics.messages if not (m.severity == "error" and (m.line or 0) > last)]
     if len(own) == len(diagnostics.messages) or any(m.severity == "error" for m in own):
         return replace(diagnostics, messages=tuple(own))
-    failed = [Message("warning", f"axiom check failed: {m.text}", m.line)
-              for m in diagnostics.messages if m not in own]
+    dropped = [m for m in diagnostics.messages if m not in own]
+    failed = [Message("warning", f"axiom check failed: {m.text}", m.line) for m in dropped]
+    synthesized: tuple[Message, ...] = ()
+    if declarations and any(_MODULE_AXIOM_REFUSAL_RE.search(m.text) for m in dropped) \
+            and any(_DECLARATION_USES_SORRY_RE.search(m.text) for m in own if m.severity == "warning"):
+        synthesized = tuple(Message("information", f"'{name}' depends on axioms: [sorryAx]", last)
+                            for name in declarations)
     returncode = 0 if diagnostics.returncode == 1 else diagnostics.returncode
-    return replace(diagnostics, returncode=returncode, messages=tuple(own + failed))
+    return replace(diagnostics, returncode=returncode, messages=tuple(own) + synthesized + tuple(failed))
 
 
 def edit_result(mode, current: Diagnostics, baseline: Diagnostics, *, as_is: bool,

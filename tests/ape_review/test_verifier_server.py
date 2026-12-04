@@ -70,6 +70,7 @@ def diagnostics(text):
         last = text.count("\n")
         out.append({"range": {"start": {"line": last, "character": 0}, "end": {"line": last, "character": 0}},
                     "severity": 2, "message": "unclosed sections or namespaces; expected: 'end Foo'"})
+    is_module = any(line.strip() == "module" for line in text.split("\n")[:5])
     for i, line in enumerate(text.split("\n")):
         rng = {"start": {"line": i, "character": 0}, "end": {"line": i, "character": 1}}
         if "IMPORTS_STALE" in line:
@@ -79,9 +80,14 @@ def diagnostics(text):
         if "sorry" in line and not line.startswith("#print"):
             out.append({"range": rng, "severity": 2, "message": "declaration uses 'sorry'"})
         if line.startswith("#print axioms "):
-            name = line.split()[-1]
-            axioms = "sorryAx" if "sorry" in text else "propext"
-            out.append({"range": rng, "severity": 3, "message": f"'{name}' depends on axioms: [{axioms}]"})
+            if is_module:  # Lean v4.27-v4.29 refuse `#print axioms` in `module` files
+                out.append({"range": rng, "severity": 1,
+                            "message": "cannot use `#print axioms` in a `module`; consider temporarily "
+                                       "removing the `module` header or placing the command in a separate file"})
+            else:
+                name = line.split()[-1]
+                axioms = "sorryAx" if "sorry" in text else "propext"
+                out.append({"range": rng, "severity": 3, "message": f"'{name}' depends on axioms: [{axioms}]"})
     return out
 
 def answer(msg, uri, version, text, previous):
@@ -292,6 +298,35 @@ def test_as_is_is_the_baseline_and_edits_route_cut_whole_or_cold(tmp_path, fake)
     assert "uses_bar" not in texts[1] and texts[1].rstrip().endswith("#print axioms Foo.baz")
     assert "uses_bar" in texts[2] and texts[2].rstrip().endswith("#print axioms Foo.bar")
     assert len(texts) == 3  # the header edit never reached the server; the as-is calls reuse the baseline
+
+
+MODULE_FOO = "module\n\n" + FOO  # Lean v4.27+ `module`-system header
+
+
+def test_sorry_in_a_module_file_is_a_forbidden_axiom_despite_the_module_refusal(tmp_path, fake):
+    script, _ = fake
+    ws = make_workspace(tmp_path / "ws", {"Mathlib/Foo.lean": MODULE_FOO})
+    pool = make_pool(script)
+    verifier = make_server_verifier(ws, pool)
+
+    async def scenario():
+        bad = await verifier.verify_edit(path="Mathlib/Foo.lean", declaration="Foo.baz",
+                                         new_declaration=PROOF_SORRY)
+        good = await verifier.verify_edit(path="Mathlib/Foo.lean", declaration="Foo.baz",
+                                          new_declaration="theorem baz : 1 = 1 := by\n  simp")
+        return bad, good
+
+    try:
+        bad, good = run(scenario())
+    finally:
+        pool.close_all()
+    assert bad.outcome == "compile_errors" and bad.success is False
+    assert bad.forbidden_axioms == ["sorryAx"]
+    assert any("sorryAx" in e for e in bad.introduced_errors)
+    assert any("declaration uses 'sorry'" in w for w in bad.introduced_warnings)
+    assert any("axiom check failed" in w and "module" in w for w in bad.introduced_warnings)
+    assert good.outcome == "compiled" and good.success is True and good.forbidden_axioms == []
+    assert any("axiom check failed" in w and "module" in w for w in good.introduced_warnings)
 
 
 def test_sorry_is_a_forbidden_axiom_and_can_be_turned_off(tmp_path, fake):

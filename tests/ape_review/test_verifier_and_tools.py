@@ -405,6 +405,38 @@ def test_a_failed_axiom_check_on_a_clean_declaration_is_a_warning_not_an_error(w
     assert result.outcome == "compiled" and result.introduced_errors == []
     assert any("axiom check failed" in w for w in result.introduced_warnings)
 
+
+# Lean v4.27-v4.29 `module` files refuse `#print axioms`. Without the synthesized sorryAx
+# information, a `sorry` edit on such a file would report `compiled`
+# (`docs/todo/axiom-check-module-files.md`).
+MODULE_REFUSAL = (
+    "cannot use `#print axioms` in a `module`; consider temporarily removing "
+    "the `module` header or placing the command in a separate file"
+)
+
+
+@pytest.mark.parametrize("sorry_warning", ["declaration uses 'sorry'", "declaration uses `sorry`"])
+def test_sorry_in_a_module_file_is_still_a_forbidden_axiom(workspace, sorry_warning):
+    def respond(code, cwd):
+        if "#print axioms" not in code:
+            return [], 0
+        return [("warning", sorry_warning, 10), ("error", MODULE_REFUSAL, 99)], 1
+
+    result = run(verifier(workspace, FakeLean(respond)).verify_edit(**EDIT))
+    assert result.outcome == "compile_errors" and result.success is False
+    assert result.forbidden_axioms == ["sorryAx"]
+    assert any("sorryAx" in e for e in result.introduced_errors)
+
+
+def test_a_clean_edit_in_a_module_file_still_compiles_despite_the_refusal(workspace):
+    def respond(code, cwd):
+        return ([("error", MODULE_REFUSAL, 99)], 1) if "#print axioms" in code else ([], 0)
+
+    result = run(verifier(workspace, FakeLean(respond)).verify_edit(**EDIT))
+    assert result.outcome == "compiled" and result.success is True
+    assert result.forbidden_axioms == []
+    assert any("axiom check failed" in w for w in result.introduced_warnings)
+
 # --- snippets and client comparison --------------------------------------------------------------
 
 def test_parse_imports_reads_the_header_only():

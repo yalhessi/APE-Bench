@@ -1040,7 +1040,7 @@ class ServerLeanVerifier:
                     raise
         if cut:
             current = drop_cut_artifacts(current, last)
-        current = settle_axiom_checks(current, last) if checked else current
+        current = settle_axiom_checks(current, last, checked) if checked else current
         if cut:  # the appended checks' lines, numbered as in the whole edited file
             current = shift_lines_after(current, last, edit.edited.rstrip().count("\n") - text.rstrip().count("\n"))
         return current, baseline
@@ -1085,7 +1085,7 @@ class ServerLeanVerifier:
             return VerifyResult(mode="snippet", outcome="tool_error", success=False,
                                 error=f"{type(exc).__name__}: {exc}", wall_seconds=time.monotonic() - started)
         self.route_log.append("snippet")
-        result = snippet_result(settle_axiom_checks(current, last) if names else current, stale,
+        result = snippet_result(settle_axiom_checks(current, last, names) if names else current, stale,
                                 check_axioms=check_axioms)
         result.wall_seconds = time.monotonic() - started
         return result
