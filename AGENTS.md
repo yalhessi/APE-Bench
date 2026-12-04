@@ -66,6 +66,9 @@ exercise the change through the caller (and `--mock`). Add a CLI command only fo
 researcher invokes directly. When preparing a pilot or handing off a run, follow
 [checkout and run procedures](docs/guides/checkout-and-runs.md#preparing-a-pilot-or-evaluation).
 
+Follow the Research Promotion Ladder when moving a variation into the tool. Core and benchmark
+infrastructure need an independent opposite-vendor review on both Standards and Spec before merge.
+
 ## Working in this checkout
 
 - Work on `develop` or a topic worktree based on it; worktrees share data stores and the Python
@@ -80,6 +83,8 @@ researcher invokes directly. When preparing a pilot or handing off a run, follow
 
 ## Pointers
 
-- Issues and specs: [issue tracker](docs/agents/issue-tracker.md), [triage labels](docs/agents/triage-labels.md).
+- Use the [coding standards](CODING_STANDARDS.md) when implementing or reviewing a change.
+- For issues and specs, see the [issue tracker](docs/agents/issue-tracker.md) and
+  [triage and stage labels](docs/agents/triage-labels.md).
 - Naming a concept or revisiting a design decision: [domain documentation](docs/agents/domain.md).
 - Architecture of this branch: `docs/plans/2026-12-03-fresh-ape-review-architecture.md`.

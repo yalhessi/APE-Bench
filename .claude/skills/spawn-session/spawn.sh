@@ -1,112 +1,426 @@
 #!/usr/bin/env bash
-# Start one thread in its own background Claude Code session: a topic branch and worktree off
-# develop (the CLAUDE.md recipe), then `claude --bg` there with a written brief. Model, effort and
-# permission mode default to the spawning session's own, read from its transcript. See SKILL.md.
-#
-#   spawn.sh start <topic> --brief <file> [--model M] [--effort E] [--permission-mode P] [--base REF]
-#   spawn.sh defaults           what start would inherit from this session
-#   spawn.sh report <id|name>   a spawned session's status and its last message
-#   spawn.sh wait <id|name>     block while it is busy (run it in the background to be woken)
-set -eu
+# One worker per topic worktree. See SKILL.md for the worker and review lifecycles.
+set -euo pipefail
+shopt -s nullglob
 
-die() { echo "spawn-session: $*" >&2; exit 1; }
-command -v jq >/dev/null || die "needs jq"
-common=$(git rev-parse --git-common-dir 2>/dev/null) || die "run inside the repository"
-main=$(cd "$(dirname "$(cd "$common" && pwd -P)")" && pwd -P)
+die() { printf 'spawn-session: %s\n' "$*" >&2; exit 1; }
+usage_error() { printf 'spawn-session: %s\n' "$*" >&2; exit 2; }
+need() { command -v "$1" >/dev/null || die "needs $1"; }
+need jq
+common=$(git rev-parse --path-format=absolute --git-common-dir) || die "run inside the repository"
+main=$(dirname "$common")
+trees=$main/.claude/worktrees
+state_root=$trees/.spawn-state
+parent=${CLAUDE_CODE_SESSION_ID:-${CODEX_THREAD_ID:-unknown}}
 
-transcript_of() {  # $1 = session id -> its transcript, wherever its working directory was
-  find "$HOME/.claude/projects" -maxdepth 2 -name "$1.jsonl" -print -quit 2>/dev/null
+transcript_of() {
+  if [[ -d $HOME/.claude/projects ]]; then
+    find "$HOME/.claude/projects" -maxdepth 2 -name "$1.jsonl" -print -quit
+  fi
 }
 
-defaults() {  # sets model, effort, mode from this session's transcript (SPAWN_TRANSCRIPT overrides)
+defaults() {
   local t=${SPAWN_TRANSCRIPT:-}
-  [ -n "$t" ] || { [ -n "${CLAUDE_CODE_SESSION_ID:-}" ] && t=$(transcript_of "$CLAUDE_CODE_SESSION_ID"); }
-  [ -n "$t" ] && [ -r "$t" ] || die "cannot find this session's transcript (CLAUDE_CODE_SESSION_ID unset?); pass --model, --effort and --permission-mode"
-  model=$(jq -r 'select(.type=="assistant") | .message.model // empty' "$t" | grep -v '^<synthetic>$' | tail -1 || true)
+  if [[ -z $t && -n ${CLAUDE_CODE_SESSION_ID:-} ]]; then t=$(transcript_of "$CLAUDE_CODE_SESSION_ID"); fi
+  [[ -n $t && -r $t ]] || die "cannot find this session's transcript; pass --model, --effort and --permission-mode"
+  model=$(jq -r 'select(.type=="assistant") | .message.model | select(. != "<synthetic>") // empty' "$t" | tail -1)
   effort=$(jq -r 'select(.type=="assistant") | .effort // empty' "$t" | tail -1)
   effort=${effort:-${CLAUDE_EFFORT:-}}
   mode=$(jq -r '.permissionMode // empty' "$t" | tail -1)
 }
 
-case "${1:-}" in
+options() {
+  while (( $# )); do
+    [[ $# -ge 2 && -n $2 ]] || usage_error "missing value for $1"
+    case "$action/$1" in
+      */--brief) brief=$2 ;; */--issue) issue=$2 ;; */--runner) runner=$2 ;;
+      */--base) base=$2 ;; */--model) model=$2 ;; */--effort) effort=$2 ;;
+      */--sandbox) sandbox=$2 ;; start/--permission-mode) mode=$2 ;; review/--out) out=$2 ;;
+      *) usage_error "unknown argument: $1" ;;
+    esac
+    shift 2
+  done
+  case "$runner" in claude|codex) ;; *) usage_error "--runner accepts claude or codex" ;; esac
+}
+
+read_spec() {
+  spec=''
+  if [[ -n $issue ]]; then
+    [[ $issue =~ ^[1-9][0-9]*$ ]] || usage_error "--issue needs a positive issue number"
+    need gh
+    local json repo=${APE_GH_REPO:-yalhessi/APE-Bench}
+    json=$(gh issue view "$issue" --repo "$repo" --json number,title,body,labels) ||
+      die "could not read $repo#$issue; check gh authentication and repository access"
+    spec=$(jq -er --argjson n "$issue" 'select(.number==$n) |
+      "GitHub issue #\(.number): \(.title)\nLabels: \(.labels | map(.name) | join(", "))\n\n\(.body // "")"' <<<"$json") ||
+      die "invalid response for $repo#$issue"
+  fi
+  if [[ -n $brief ]]; then
+    [[ -f $brief && -s $brief && -r $brief ]] || die "cannot read nonempty brief: $brief"
+    spec+=${spec:+$'\n\n'}$(cat -- "$brief")
+  fi
+}
+
+claude_defaults() {
+  local given_model=$model given_effort=$effort given_mode=$mode
+  if [[ -z $model || -z $effort || -z $mode ]]; then defaults; fi
+  model=${given_model:-$model} effort=${given_effort:-$effort} mode=${given_mode:-$mode}
+  [[ -n $model ]] || die "no model given and none found in this session's transcript"
+  case "$effort" in low|medium|high|xhigh|max) ;; *) usage_error "effort '$effort' is not one of low medium high xhigh max" ;; esac
+  case "$mode" in acceptEdits|auto|bypassPermissions|manual|dontAsk|plan) ;; *) usage_error "invalid Claude permission mode '$mode'" ;; esac
+  if [[ $mode == bypassPermissions ]] &&
+     ! jq -e '.bypassPermissionsModeAccepted' "$HOME/.claude.json" >/dev/null 2>&1 &&
+     ! jq -e '.skipDangerousModePermissionPrompt' "$HOME/.claude/settings.json" >/dev/null 2>&1; then
+    die "--bg in bypassPermissions needs the disclaimer accepted once: run claude --dangerously-skip-permissions in a terminal, or pass another --permission-mode"
+  fi
+}
+
+model_args() {
+  args=()
+  if [[ -n $model ]]; then args+=(--model "$model"); fi
+  if [[ -n $effort ]]; then
+    case "$runner" in
+      codex) args+=(-c "model_reasoning_effort=\"$effort\"") ;;
+      claude) args+=(--effort "$effort") ;;
+    esac
+  fi
+}
+
+topic_paths() {
+  [[ $topic =~ ^[a-z0-9._][a-z0-9._-]*$ ]] && git check-ref-format --branch "$topic" >/dev/null 2>&1 ||
+    usage_error "topic must be a branch-safe name: lower case, digits, . _ -"
+  wt=$trees/$topic
+  state_dir=$state_root/$topic
+}
+
+lock_topic() {
+  # Keep the lock inode across finish/restart. Detached workers close descriptor 9.
+  mkdir -p "$state_root/.locks"
+  exec 9>"$state_root/.locks/$topic"
+  flock -n 9 || die "another start or finish is in progress for '$topic'"
+}
+
+claude_agents() {
+  command -v claude >/dev/null && claude agents --json "$@" 9>&-
+}
+
+active_agents() {
+  local rows
+  if rows=$(claude_agents); then printf '%s\n' "$rows"
+  elif [[ -f $state_dir/run.json ]] && jq -e '.runner=="claude"' "$state_dir/run.json" >/dev/null; then
+    die "cannot check the tracked Claude session in $wt"
+  else
+    echo '[]'  # Codex can operate with the worktree process check alone.
+  fi
+}
+
+claude_row() {
+  jq -c --arg k "$1" '[.[] | select(.name==$k or (.sessionId // "" | startswith($k)))] | last // empty'
+}
+
+# Linux process start time is stable across exec and distinguishes a reused PID.
+birth_time() {
+  sed -En 's/^.*\) [^ZX] //p' "/proc/$1/stat" 2>/dev/null | cut -d' ' -f19 || true
+}
+
+owned_codex() {
+  local pid birth
+  read -r pid birth < <(jq -r '[.pid,.birth] | @tsv' <<<"$1")
+  [[ $pid =~ ^[1-9][0-9]*$ && -n $birth && $(birth_time "$pid") == "$birth" ]]
+}
+
+# Called in a background shell. Keep a session leader until its CLI and leftover children exit.
+run_group() {
+  exec nohup setsid bash -c '
+    exit_file=$1; shift
+    trap ":" TERM
+    rc=0; "$@" || rc=$?
+    if pkill -TERM -A -g "$$"; then
+      sleep 0.1
+      pkill -KILL -A -g "$$" || :
+    fi
+    if [[ -n $exit_file ]]; then
+      printf "%s\n" "$rc" > "$exit_file.tmp" && mv -- "$exit_file.tmp" "$exit_file"
+    fi
+    exit "$rc"
+  ' spawn-session "$@"
+}
+
+stop_group() {
+  local pid=$1 birth=$2
+  [[ -n $birth && $(birth_time "$pid") == "$birth" ]] || return 0
+  # A freshly forked shell may still be entering setsid.
+  kill -TERM -- "-$pid" 2>/dev/null || kill -TERM "$pid" 2>/dev/null || return 0
+  for _ in {1..20}; do
+    [[ $(birth_time "$pid") == "$birth" ]] || return 0
+    sleep 0.1
+  done
+  if [[ $(birth_time "$pid") == "$birth" ]]; then
+    kill -KILL -- "-$pid" 2>/dev/null || [[ $(birth_time "$pid") != "$birth" ]] || die "could not stop pid $pid"
+  fi
+}
+
+check_tree() {
+  [[ $(git -C "$wt" rev-parse --show-toplevel) == "$wt" &&
+     $(git -C "$wt" rev-parse --path-format=absolute --git-common-dir) == "$common" &&
+     $(git -C "$wt" symbolic-ref --short HEAD) == "$topic" ]] ||
+    die "$wt is not the registered worktree for branch $topic"
+}
+
+other_sessions() {
+  (cd "$wt" && bash -c 'source "$1"; sessions_sharing_tree' _ "$main/.claude/hooks/lib.sh")
+  local p cwd
+  for p in $(pgrep -u "$UID" -x codex || true); do
+    cwd=$(readlink "/proc/$p/cwd") || continue
+    if [[ $cwd == "$wt" || $cwd == "$wt/"* ]]; then echo "$p"; fi
+  done
+}
+
+prepare_tree() {
+  local live others
+  live=$(active_agents)
+  if jq -e --arg t "$topic" --arg w "$wt" 'any(.[]; .name==$t or .cwd==$w)' <<<"$live" >/dev/null; then
+    die "a live session already has name '$topic' or worktree '$wt'"
+  fi
+  if [[ -f $state_dir/run.json ]] && owned_codex "$(cat "$state_dir/run.json")"; then
+    die "a Codex worker is already working in $wt"
+  fi
+  if [[ -e $wt ]]; then
+    check_tree
+    others=$(other_sessions)
+    [[ -z $others ]] || die "a session is already working in $wt (pids $others): one working tree per session"
+  elif git -C "$main" show-ref --verify -q "refs/heads/$topic"; then
+    git -C "$main" worktree add -q "$wt" "$topic"
+  else
+    git -C "$main" worktree add -q -b "$topic" "$wt" "$base"
+  fi
+  "$main/.claude/worktree-setup.sh" "$wt" >/dev/null
+}
+
+start() {
+  [[ -z ${APE_SPAWNED_BY:-} ]] || die "spawned sessions do not spawn (parent $APE_SPAWNED_BY); name the follow-on thread in your report"
+  topic_paths
+  [[ -n $brief || -n $issue ]] || usage_error "--brief <file> is required unless --issue <N> is supplied"
+  read_spec
+  if [[ $runner == claude ]]; then claude_defaults; fi
+  need "$runner"
+  model_args
+  lock_topic
+  prepare_tree
+  mkdir -p "$state_dir"
+  local rules id started pid=null birth='' log=$state_dir/run.log last=$state_dir/last_message.md exit_file=$state_dir/exit_code
+  rules="You were started by session $parent through spawn-session. Follow AGENTS.md and CLAUDE.md.
+Work only on the assigned thread, on branch $topic in $wt.
+Do not start sessions yourself; name any follow-on threads in your report.
+Commit at each step boundary with explicit paths. Never merge, push, rewrite history, or delete branches.
+Spend nothing: no --execute or paid calls unless the brief explicitly authorizes that exact command.
+Do not ask interactive questions. End with commit hashes, measurements, remaining work and decisions."
+  if [[ -n $issue ]]; then rules+=$'\n'"Include Refs #$issue in every commit message."; fi
+  cd "$wt"
+  started=$(date -u +%FT%TZ)
+  if [[ $runner == claude ]]; then
+    local launch native_row
+    launch=$(APE_SPAWNED_BY="$parent" claude --bg -n "$topic" "${args[@]}" --permission-mode "$mode" \
+      --settings "$(jq -cn --arg p "$parent" '{env:{APE_SPAWNED_BY:$p}}')" \
+      --append-system-prompt "$rules" -- "$spec" 9>&- 2>&1) || die "claude --bg failed: $launch"
+    id=$(sed -nE 's/^backgrounded · ([0-9a-fA-F-]+) · .*/\1/p' <<<"$launch")
+    [[ -n $id ]] || die "claude --bg did not report a session id: $launch"
+    native_row=$(claude_agents --all | claude_row "$id") || native_row=''
+    if [[ -n $native_row ]]; then
+      id=$(jq -r .sessionId <<<"$native_row")
+      pid=$(jq -c '.pid // null' <<<"$native_row")
+    fi
+    printf '%s\n' "$launch" > "$log"
+    rm -f -- "$last" "$exit_file"
+    last=$(transcript_of "$id")
+    exit_file=''  # Claude reports daemon status rather than a process exit code.
+  else
+    id=$(cat /proc/sys/kernel/random/uuid)
+    rm -f -- "$exit_file" "$last"
+    APE_SPAWNED_BY="$parent" run_group "$exit_file" codex exec -C "$wt" --color never -o "$last" -s "$sandbox" "${args[@]}" - \
+      <<<"$rules"$'\n\n'"$spec" >"$log" 2>&1 9>&- &
+    pid=$!
+    birth=$(birth_time "$pid")
+  fi
+  if ! jq -n --arg topic "$topic" --arg runner "$runner" --arg id "$id" --argjson pid "$pid" --arg birth "$birth" \
+    --arg wt "$wt" --arg started "$started" --arg log "$log" --arg last "$last" \
+    --argjson issue "${issue:-null}" --arg exit_file "$exit_file" \
+    '{topic:$topic, runner:$runner, id:$id, pid:$pid, birth:$birth, branch:$topic, worktree:$wt,
+      started_at:$started, log:$log, last_message:($last | select(length>0) // null), issue:$issue,
+      exit_file:($exit_file | select(length>0) // null)}' \
+    > "$state_dir/run.tmp" || ! mv -T -- "$state_dir/run.tmp" "$state_dir/run.json"; then
+    if [[ $runner == codex ]]; then
+      stop_group "$pid" "$birth"
+      wait "$pid" 2>/dev/null || true
+    fi
+    if [[ -f $state_dir/run.tmp ]]; then rm -f -- "$state_dir/run.tmp"; fi
+    die "could not record worker in $state_dir/run.json"
+  fi
+  printf 'spawned %s · %s\n  runner %s  branch %s  worktree %s\n' "$topic" "$id" "$runner" "$topic" "$wt"
+  if [[ $runner == claude ]]; then
+    printf '  model %s  effort %s  permission-mode %s\n  watch: claude logs %s   open: claude attach %s\n' "$model" "$effort" "$mode" "$id" "$id"
+  fi
+  printf '  report: %s report %s\n' "$0" "$id"
+}
+
+lookup() {
+  local files=("$state_root"/*/run.json)
+  jq -sc --arg k "$1" 'map(select(.topic==$k))[0] // map(select(.id | startswith($k)))[0] // empty' "${files[@]}" </dev/null
+}
+
+inspect() {
+  # Sets the fields shared by report, wait and status. Native Claude remains authoritative for --bg.
+  local record=$1 key=$2 native=$3 exit_file
+  row='' detail='' rc=0
+  if [[ -n $record ]]; then
+    read -r topic runner id < <(jq -r '[.topic,.runner,.id] | @tsv' <<<"$record")
+    wt=$(jq -r .worktree <<<"$record")
+  else
+    runner=claude id=$key
+  fi
+  if [[ $runner == claude ]]; then
+    row=$(claude_row "$id" <<<"$native")
+    if [[ -n $row ]]; then
+      topic=$(jq -r .name <<<"$row"); wt=$(jq -r .cwd <<<"$row"); id=$(jq -r .sessionId <<<"$row")
+      detail=$(jq -r .status <<<"$row")
+      case "$detail" in
+        busy|running|starting) status=running ;;
+        failed|error|crashed) status=failed; rc=1 ;;
+        *) status=done ;;
+      esac
+    elif [[ -n $record && -z $native ]]; then
+      status=unavailable detail="cannot query Claude" rc=1
+    elif [[ -n $record ]]; then
+      status=failed detail="session disappeared" rc=1
+    else
+      status=missing
+    fi
+  elif owned_codex "$record"; then
+    status=running
+  else
+    exit_file=$(jq -r .exit_file <<<"$record")
+    if [[ -s $exit_file ]]; then
+      rc=$(cat -- "$exit_file")
+      if [[ $rc == 0 ]]; then status=done; else status=failed detail="exit $rc"; fi
+    else
+      status=failed detail="worker disappeared" rc=1
+    fi
+  fi
+}
+
+wait_worker() {
+  local key=$1 record native
+  record=$(lookup "$key")
+  if [[ $(jq -r .runner <<<"$record") == codex ]]; then
+    while owned_codex "$record"; do sleep "${SPAWN_WAIT_INTERVAL:-1}"; done
+  else
+    while native=$(claude_agents --all 2>/dev/null); do
+      inspect "$record" "$key" "$native"
+      [[ $status == running ]] || break
+      sleep 5
+    done
+  fi
+  return 0
+}
+
+report() {
+  local key=$1 record native='' last log message
+  record=$(lookup "$key")
+  if [[ $(jq -r .runner <<<"$record") != codex ]]; then native=$(claude_agents --all) || native=''; fi
+  inspect "$record" "$key" "$native"
+  [[ $status != missing ]] || die "no session '$key'"
+  local kind=''
+  if [[ -n $row ]]; then kind=$(jq -r '.kind // empty' <<<"$row"); fi
+  printf '%s · %.8s · %s%s · %s%s · %s\n' "$topic" "$id" "$runner" "${kind:+ · $kind}" "$status" "${detail:+ ($detail)}" "$wt"
+  last=$(jq -r '.last_message // empty' <<<"$record")
+  if [[ $runner == claude ]]; then
+    if [[ ! -f $last ]]; then last=$(transcript_of "$id"); fi
+    if [[ -f $last ]]; then
+      message=$(jq -rs '[.[] | select(.type=="assistant") | [.message.content[]? | select(.type=="text") | .text] |
+        join("") | select(length>0)] | last // empty' "$last")
+      if [[ -n $message ]]; then printf '%s\n' "$message"; return "$rc"; fi
+    fi
+  fi
+  if [[ $runner == codex && -s $last ]]; then cat -- "$last"
+  elif [[ -n $record ]]; then
+    log=$(jq -r .log <<<"$record")
+    tail -n 12 -- "$log"
+  else echo '(no message yet)'; fi
+  return "$rc"
+}
+
+list_status() {
+  local native file record
+  native=$(claude_agents --all) || native=''
+  printf 'NAME\tRUNNER\tSTATUS\tBRANCH\tWORKTREE\n'
+  for file in "$state_root"/*/run.json; do
+    record=$(cat "$file"); inspect "$record" '' "$native"
+    printf '%s\t%s\t%s\t%s\t%s\n' "$topic" "$runner" "$status" "$topic" "$wt"
+  done
+  # Include background workers from before run.json existed.
+  while IFS= read -r record; do
+    id=$(jq -r .sessionId <<<"$record"); inspect '' "$id" "$native"
+    if [[ -d $wt && ! -f $state_root/$topic/run.json ]]; then
+      printf '%s\tclaude\t%s\t%s\t%s\n' "$topic" "$status" "$topic" "$wt"
+    fi
+  done < <(jq -c --arg root "$trees/" '.[] | select(.kind=="background" and .cwd==($root+.name))' <<<"$native")
+}
+
+finish() {
+  topic_paths
+  lock_topic
+  check_tree
+  local dirty record='' live row='' id='' pid birth others
+  dirty=$(git -C "$wt" status --porcelain --untracked-files=all)
+  [[ -z $dirty || $force == --force ]] || die "dirty worktree $wt; commit the changes or pass --force to discard them"
+  live=$(active_agents)
+  if [[ -f $state_dir/run.json ]]; then record=$(cat "$state_dir/run.json"); fi
+  if [[ -z $record || $(jq -r .runner <<<"$record") == claude ]]; then
+    id=$topic
+    if [[ -n $record ]]; then id=$(jq -r .id <<<"$record"); fi
+    row=$(claude_row "$id" <<<"$live" | jq -c --arg wt "$wt" 'select(.cwd==$wt and .kind=="background")')
+  fi
+  id=$(jq -r .sessionId <<<"$row")
+  if jq -e --arg w "$wt" --arg id "$id" 'any(.[]; .cwd==$w and .sessionId!=$id)' <<<"$live" >/dev/null; then
+    die "another session is still in $wt"
+  fi
+  if [[ -n $record && $(jq -r .runner <<<"$record") == codex ]]; then
+    read -r pid birth < <(jq -r '[.pid,.birth] | @tsv' <<<"$record")
+    stop_group "$pid" "$birth"
+  fi
+  if [[ -n $id ]]; then claude stop "$id"; fi
+  others=$(other_sessions)
+  [[ -z $others ]] || die "another session is still in $wt (pids $others)"
+  git -C "$main" worktree remove ${force:+"$force"} "$wt"
+  rm -f -- "$state_dir"/{run.json,run.tmp,exit_code,exit_code.tmp,last_message.md,run.log}
+  if [[ -d $state_dir ]]; then rmdir --ignore-fail-on-non-empty -- "$state_dir"; fi
+  printf 'removed worktree %s; branch %s retained\n' "$wt" "$topic"
+}
+
+action=${1:-}
+topic=${2:-}
+brief='' issue='' model='' effort='' mode='' out='' sandbox=danger-full-access
+case "$action" in
   defaults)
-    defaults; printf 'model=%s\neffort=%s\npermission-mode=%s\n' "$model" "$effort" "$mode"; exit 0 ;;
-  report)
-    [ -n "${2:-}" ] || die "usage: spawn.sh report <id|name>"
-    row=$(claude agents --json --all 2>/dev/null | jq -c --arg k "$2" '[.[] | select(.name==$k or (.sessionId|startswith($k)))] | last // empty')
-    [ -n "$row" ] || die "no session '$2' in claude agents --all"
-    echo "$row" | jq -r '"\(.name) · \(.sessionId[0:8]) · \(.kind) · \(.status) · \(.cwd)"'
-    t=$(transcript_of "$(echo "$row" | jq -r .sessionId)")
-    [ -n "$t" ] || die "no transcript yet"
-    jq -rs '[.[] | select(.type=="assistant") | [.message.content[]? | select(.type=="text") | .text] | join("")
-             | select(. != "")] | last // "(no message yet)"' "$t"
-    exit 0 ;;
-  wait)  # for run_in_background: returns once the session is not busy (idle, waiting, or gone)
-    [ -n "${2:-}" ] || die "usage: spawn.sh wait <id|name>"
-    while claude agents --json 2>/dev/null | jq -e --arg k "$2" \
-        'any(.[]; (.name==$k or (.sessionId|startswith($k))) and .status=="busy")' >/dev/null; do sleep 20; done
-    exit 0 ;;
-  start) shift ;;
-  *) sed -n '2,9p' "$0" >&2; exit 2 ;;
+    (( $# == 1 )) || usage_error "usage: spawn.sh defaults"
+    defaults
+    printf 'model=%s\neffort=%s\npermission-mode=%s\n' "$model" "$effort" "$mode" ;;
+  start|review)
+    [[ -n $topic ]] || usage_error "usage: spawn.sh $action <topic-or-ref> [options]"
+    shift 2
+    if [[ $action == start ]]; then runner=claude base=develop; else runner=codex base=''; fi
+    options "$@"
+    if [[ $action == start ]]; then start; else
+      source "$(dirname "${BASH_SOURCE[0]}")/review.sh"
+      review "$topic"
+    fi ;;
+  report|wait)
+    [[ $# == 2 && -n $topic ]] || usage_error "usage: spawn.sh $action <id|name>"
+    if [[ $action == wait ]]; then wait_worker "$topic"; else report "$topic"; fi ;;
+  status) (( $# == 1 )) || usage_error "usage: spawn.sh status"; list_status ;;
+  finish)
+    force=${3:-}
+    [[ -n $topic && $# -le 3 && ( -z $force || $force == --force ) ]] || usage_error "usage: spawn.sh finish <topic> [--force]"
+    finish ;;
+  *) usage_error "usage: spawn.sh {defaults|start|report|wait|status|review|finish} (see SKILL.md)" ;;
 esac
-
-[ -z "${APE_SPAWNED_BY:-}" ] || die "this session was itself spawned (by $APE_SPAWNED_BY), and spawned sessions do not spawn: write the follow-on thread into docs/todo/ and name it in your report"
-topic=${1:-}; shift || true
-case "$topic" in ''|-*|*[!a-z0-9._-]*) die "topic must be a branch-safe name: lower case, digits, . _ -" ;; esac
-brief='' model='' effort='' mode='' base=develop
-while [ $# -gt 0 ]; do
-  case "$1" in
-    --brief) brief=${2:?}; shift 2 ;;
-    --model) model=${2:?}; shift 2 ;;
-    --effort) effort=${2:?}; shift 2 ;;
-    --permission-mode) mode=${2:?}; shift 2 ;;
-    --base) base=${2:?}; shift 2 ;;
-    *) die "unknown argument: $1" ;;
-  esac
-done
-[ -n "$brief" ] && [ -s "$brief" ] || die "--brief <file> is required: the thread starts from a written brief, not from this conversation"
-given_model=$model given_effort=$effort given_mode=$mode
-if [ -z "$model" ] || [ -z "$effort" ] || [ -z "$mode" ]; then defaults; fi
-model=${given_model:-$model} effort=${given_effort:-$effort} mode=${given_mode:-$mode}
-[ -n "$model" ] || die "no model given and none found in this session's transcript"
-case "$effort" in low|medium|high|xhigh|max) ;; *) die "effort '$effort' is not one of low medium high xhigh max" ;; esac
-case "$mode" in acceptEdits|auto|bypassPermissions|manual|dontAsk|plan) ;; *) die "permission mode '$mode' is not one claude accepts" ;; esac
-# `claude --bg` refuses bypass until the disclaimer is accepted in the CLI itself (VSCode's own
-# allowDangerouslySkipPermissions does not count), and auto until it is opted into once. Accepting
-# writes skipDangerousModePermissionPrompt to ~/.claude/settings.json (2.1.287); the CLI also
-# honours bypassPermissionsModeAccepted in ~/.claude.json.
-if [ "$mode" = bypassPermissions ] \
-   && [ "$(jq -r '.bypassPermissionsModeAccepted // false' "$HOME/.claude.json" 2>/dev/null)" != true ] \
-   && [ "$(jq -r '.skipDangerousModePermissionPrompt // false' "$HOME/.claude/settings.json" 2>/dev/null)" != true ]; then
-  die "--bg in bypassPermissions needs the disclaimer accepted once: the user runs \`claude --dangerously-skip-permissions\` in a terminal. Or pass another --permission-mode"
-fi
-claude agents --json 2>/dev/null | jq -e --arg n "$topic" 'any(.[]; .name==$n)' >/dev/null \
-  && die "a live session is already named '$topic' (claude agents)"
-
-wt="$main/.claude/worktrees/$topic"
-if git -C "$main" worktree list --porcelain | grep -qxF "worktree $wt"; then
-  others=$(cd "$wt" && bash -c 'source "$1"; sessions_sharing_tree' _ "$main/.claude/hooks/lib.sh" || true)
-  [ -z "$others" ] || die "a session is already working in $wt (pids $others): one working tree per session"
-elif git -C "$main" show-ref --verify -q "refs/heads/$topic"; then
-  git -C "$main" worktree add -q "$wt" "$topic"
-else
-  git -C "$main" worktree add -q -b "$topic" "$wt" "$base"
-fi
-"$main/.claude/worktree-setup.sh" "$wt" >/dev/null
-
-parent=${CLAUDE_CODE_SESSION_ID:-unknown}
-rules="You were started by another Claude Code session (${parent:0:8}) through the spawn-session skill, to work one thread with nobody watching. On top of CLAUDE.md:
-- Your thread is the brief in your first message, on branch $topic in $wt. Work only that thread; any other hypothesis you surface goes into docs/todo/ as CLAUDE.md says.
-- Commit at every step boundary on $topic. Never merge into develop, push, rewrite history or delete a branch: merging is the spawning session's or the user's step.
-- Spend nothing: no command with --execute and no paid API call, unless your brief names that exact command as authorized.
-- Do not start sessions yourself (spawn.sh refuses in a spawned session); name follow-on threads in your report.
-- Nobody answers questions while you run, so do not use AskUserQuestion. When a decision is the user's, stop and put it in your report.
-- Your last message is your report, read by the spawning session: what is committed (hashes), what was measured, what is left, and any decision needed."
-out=$(cd "$wt" && claude "$(cat "$brief")" --bg -n "$topic" --model "$model" --effort "$effort" \
-  --permission-mode "$mode" --settings "$(jq -cn --arg p "$parent" '{env:{APE_SPAWNED_BY:$p}}')" \
-  --append-system-prompt "$rules" 2>&1) || die "claude --bg failed: $out"
-id=$(printf '%s\n' "$out" | sed -n 's/^backgrounded · \([0-9a-f]*\) · .*/\1/p')
-[ -n "$id" ] || die "claude --bg did not report a session id: $out"
-printf 'spawned %s · %s\n  branch %s  worktree %s\n  model %s  effort %s  permission-mode %s\n' \
-  "$topic" "$id" "$topic" "$wt" "$model" "$effort" "$mode"
-printf '  watch: claude logs %s   report: %s report %s   open: claude attach %s\n' "$id" "$0" "$id" "$id"
