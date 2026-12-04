@@ -12,11 +12,17 @@ from pathlib import Path
 import uuid
 
 from ape.scaffolds.base import BaseScaffold
+from ape.scaffolds.skills import (
+    APE_AGENT_REPO_SKILL_DIRS,
+    SKILL_TOOL_NAMES,
+    materialize_task_skills,
+)
 from rich.console import Console
 
 from .conversation import ApeAgentConversationManager
 from ape.toolkits.mcp_manager import MCPManager
 from ape.toolkits.registry import get_all_tool_names
+import ape.toolkits.skills  # noqa: F401
 from .config import ApeAgentConfig
 
 if TYPE_CHECKING:
@@ -45,6 +51,7 @@ class ApeAgentScaffold(BaseScaffold):
         self.conversation_manager: Optional[ApeAgentConversationManager] = None
         self.mcp_manager: Optional[MCPManager] = None
         self.conversation_session = None
+        self.managed_skills = None
     
     async def run_interactive_session(
         self,
@@ -53,11 +60,18 @@ class ApeAgentScaffold(BaseScaffold):
         oneshot_mode: bool = False
     ) -> None:
         """Convenience entry point for CLI mode."""
+        async def termination_callback(_result) -> None:
+            """Stop the interactive conversation when a task submits a final result."""
+            if self.conversation_manager is not None:
+                self.conversation_manager.request_stop()
+                if self.logger:
+                    self.logger.info("[ApeAgentScaffold] Interactive task submitted a result; stopping session")
+
         task._cli_initial_prompt = initial_prompt
         task._cli_oneshot_mode = oneshot_mode
         await self.solve(
             task=task,
-            termination_callback=lambda x: None,
+            termination_callback=termination_callback,
             orchestrator_id="cli",
             attempt_path=None,
             cost_limit=None
@@ -65,11 +79,24 @@ class ApeAgentScaffold(BaseScaffold):
 
     async def _setup_components(self) -> None:
         """Set up ApeAgent-specific components."""
+        await self._emit_progress("Initializing APE Agent conversation manager...")
         if self.is_cli_mode:
             from .cli.ui.confirmation import UserConfirmationBridge
             self.console = Console()
             self.confirmation_bridge = UserConfirmationBridge(self.console)
             self.logger.debug("CLI mode: initialized console and UserConfirmationBridge")
+
+        self.managed_skills = materialize_task_skills(
+            self.task,
+            self.logger,
+            repo_skill_dirs=APE_AGENT_REPO_SKILL_DIRS,
+        )
+        if self.managed_skills and self.managed_skills.skills:
+            skill_names = ", ".join(skill.name for skill in self.managed_skills.skills)
+            await self._emit_progress(f"Managed skills available: {skill_names}")
+            self.logger.info("[ApeAgentScaffold] Managed skills available: %s", skill_names)
+        else:
+            self.logger.info("[ApeAgentScaffold] No managed skills resolved for this task")
 
         self.conversation_manager = ApeAgentConversationManager(
             config=self.task.config,
@@ -77,10 +104,12 @@ class ApeAgentScaffold(BaseScaffold):
             cost_limit=self.cost_limit,
             logger=self.logger,
             interrupt_event=None,
-            is_cli_mode=self.is_cli_mode
+            is_cli_mode=self.is_cli_mode,
+            token_limit=self.token_limit
         )
         await self.conversation_manager.initialize()
 
+        await self._emit_progress("Registering tools and starting the in-process MCP server...")
         await self._setup_tools()
         self.conversation_session = None
 
@@ -108,11 +137,18 @@ class ApeAgentScaffold(BaseScaffold):
         config = self.task.config
         task_config = config.task_config
         all_available_tools = set(get_all_tool_names())
+        has_managed_skills = bool(self.managed_skills and self.managed_skills.skills)
+        if not has_managed_skills:
+            all_available_tools -= SKILL_TOOL_NAMES
         
         if task_config.enabled_tools is not None:
             base_enabled = set(task_config.enabled_tools) & all_available_tools
         else:
             base_enabled = all_available_tools - set(task_config.disabled_tools or [])
+
+        if has_managed_skills:
+            disabled_tools = set(task_config.disabled_tools or [])
+            base_enabled |= (SKILL_TOOL_NAMES - disabled_tools) & all_available_tools
         
         return base_enabled
 
@@ -246,7 +282,7 @@ class ApeAgentScaffold(BaseScaffold):
             await self.conversation_manager.run_conversation(
                 prompt=initial_prompt,
                 mcp_instance=self.mcp_manager.get_client(),
-                force_tool_use=False,
+                force_tool_use=getattr(self.task, "_cli_force_tool_use", False),
                 streaming=True,
                 streaming_callback=streaming_callback,
                 user_input_callback=user_input_callback if not oneshot_mode else None

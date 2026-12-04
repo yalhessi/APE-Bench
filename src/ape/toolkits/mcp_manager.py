@@ -18,18 +18,26 @@ import asyncio
 import logging
 import socket
 from typing import Optional, Dict, Any, Set, TYPE_CHECKING
+
+import uvicorn
 from fastmcp import FastMCP, Client
 
 from ape.scaffolds.base import ComponentSetupError
+from ape.scaffolds.skills import SKILL_TOOL_NAMES, get_task_managed_skills
 from ape.toolkits.registry import get_all_tool_names, list_registered_tools
 from ape.toolkits.file_system import FileSystemToolsProvider
 from ape.toolkits.execute.bash import BashExecuteToolsProvider
+from ape.toolkits.skills import SkillToolsProvider
+from ape.utils.http_server import EmbeddedHTTPServer
 from ape.utils.logging import create_mcp_log_handler
 
 if TYPE_CHECKING:
 	from ape.tasks.base import BaseTask
 	from ape.scaffolds.config import BaseScaffoldConfig
 	from ape.toolkits.base import BaseToolsProvider
+
+
+_HTTP_SHUTDOWN_TIMEOUT = 5.0
 
 
 def _allocate_port() -> int:
@@ -99,7 +107,8 @@ class MCPManager:
 
 		# HTTP server mode components
 		self.http_server_task: Optional[asyncio.Task] = None
-		self._http_server: Optional[Any] = None
+		self._http_server: Optional[EmbeddedHTTPServer] = None
+		self._http_cleanup_task: Optional[asyncio.Task] = None
 		self._server_port: Optional[int] = None
 		self._server_url: Optional[str] = None
 
@@ -124,6 +133,11 @@ class MCPManager:
 		"""
 		all_available_tools = set(get_all_tool_names())
 
+		managed_skills = get_task_managed_skills(self.task)
+		has_managed_skills = bool(managed_skills and managed_skills.skills)
+		if self.config.scaffold_type != "ape_agent" or not has_managed_skills:
+			all_available_tools = all_available_tools - SKILL_TOOL_NAMES
+
 		# If not using native tools, remove file system and bash execution tools from MCP layer
 		# to avoid duplication with SDK builtin tools
 		if not self.use_native_tools:
@@ -131,7 +145,7 @@ class MCPManager:
 			native_tools_to_disable = {
 				tool_name
 				for tool_name, provider_class in registered_tools.items()
-				if provider_class in (FileSystemToolsProvider, BashExecuteToolsProvider)
+				if provider_class in (FileSystemToolsProvider, BashExecuteToolsProvider, SkillToolsProvider)
 			}
 			all_available_tools = all_available_tools - native_tools_to_disable
 			self.logger.info(
@@ -283,6 +297,8 @@ class MCPManager:
 		Raises:
 			ComponentSetupError: If setup fails
 		"""
+		if self._http_cleanup_task is not None:
+			raise ComponentSetupError("Previous MCP HTTP server is still shutting down")
 		if self._mode is not None:
 			raise ComponentSetupError(f"MCPManager already set up in {self._mode} mode")
 
@@ -309,7 +325,7 @@ class MCPManager:
 			self.logger.info(f"[MCPManager] Direct mode setup complete, tools: {sorted(enabled_tools)}")
 
 		except Exception as e:
-			await self._cleanup_partial()
+			await self.cleanup()
 			raise ComponentSetupError(f"Failed to setup MCP direct mode: {e}") from e
 
 	async def setup_http_mode(self, custom_enabled_tools: Optional[Set[str]] = None) -> None:
@@ -325,6 +341,8 @@ class MCPManager:
 		Raises:
 			ComponentSetupError: If setup fails after all retries
 		"""
+		if self._http_cleanup_task is not None:
+			raise ComponentSetupError("Previous MCP HTTP server is still shutting down")
 		if self._mode is not None:
 			raise ComponentSetupError(f"MCPManager already set up in {self._mode} mode")
 
@@ -347,6 +365,9 @@ class MCPManager:
 				)
 				return
 
+			except asyncio.CancelledError:
+				await self.cleanup()
+				raise
 			except Exception as e:
 				last_error = e
 				self.logger.warning(
@@ -355,7 +376,7 @@ class MCPManager:
 				)
 
 				# Cleanup before retry
-				await self._cleanup_partial()
+				await self.cleanup()
 
 				if attempt < max_retries - 1:
 					wait_time = 1.0 * (attempt + 1)  # Exponential backoff
@@ -408,22 +429,14 @@ class MCPManager:
 			f"[MCPManager] Allocated port {self._server_port} for attempt {attempt_number + 1}"
 		)
 
-		# Create HTTP app (for path computation) and start server via FastMCP
 		app = self.mcp_server.http_app(transport="http")
-		self.http_server_task = asyncio.create_task(
-			self.mcp_server.run_async(
-				transport="http",
-				show_banner=False,
-				host="127.0.0.1",
-				port=self._server_port,
-				log_level="error",
-				uvicorn_config={
-					"access_log": False,
-					"timeout_graceful_shutdown": 0,
-					"lifespan": "on",
-				},
-			)
+		config = uvicorn.Config(
+			app, host="127.0.0.1", port=self._server_port, lifespan="on",
+			access_log=False, log_config=None, log_level="error",
+			timeout_graceful_shutdown=2, ws="websockets-sansio",
 		)
+		self._http_server = EmbeddedHTTPServer(config)
+		self.http_server_task = asyncio.create_task(self._http_server.serve())
 
 		# Build server URL
 		path = app.state.path or ""
@@ -475,7 +488,7 @@ class MCPManager:
 					raise ComponentSetupError(f"HTTP server task failed: {e}") from e
 
 			if not uvicorn_started:
-				if self.mcp_server and self.mcp_server._started.is_set():
+				if self._http_server.started:
 					self.logger.debug(
 						f"[MCPManager] MCP server started (took {elapsed:.2f}s, "
 						f"port={self._server_port})"
@@ -571,44 +584,66 @@ class MCPManager:
 			raise RuntimeError(f"get_server_url() only available in HTTP mode, current mode: {self._mode}")
 		return self._server_url
 
-	async def _cleanup_partial(self) -> None:
-		"""Clean up partial setup (called on setup failure before retry)."""
-		self.logger.debug("[MCPManager] Starting partial cleanup...")
+	async def cleanup(self) -> None:
+		"""Release a full or partially initialized MCP client/server and its tools."""
+		server_task = self.http_server_task
+		if server_task is None:
+			# Direct clients must exit their AnyIO context in the caller's task.
+			await self._release_resources()
+			return
 
-		# Clean up tool instances
+		if self._http_cleanup_task is None:
+			self.logger.debug(f"[MCPManager] Stopping HTTP server on port {self._server_port}")
+			self._mode = None
+			self._http_server.should_exit = True
+			self._http_cleanup_task = asyncio.create_task(self._finish_http_cleanup(server_task))
+		cleanup_task = self._http_cleanup_task
+		deadline = asyncio.get_running_loop().time() + _HTTP_SHUTDOWN_TIMEOUT
+
+		async def join_cleanup():
+			# The deadline bounds the caller's wait for Uvicorn. Cancelling serve()
+			# here would strand the listener or interrupt the ASGI lifespan.
+			remaining = deadline - asyncio.get_running_loop().time()
+			_, pending = await asyncio.wait({server_task}, timeout=remaining)
+			if pending:
+				raise TimeoutError("MCP HTTP shutdown is still running")
+			await asyncio.shield(cleanup_task)
+
+		try:
+			await join_cleanup()
+		except asyncio.CancelledError:
+			# The worker sweeps pending tasks when the attempt returns. Give our
+			# shutdown the rest of its deadline before passing cancellation back.
+			try:
+				await join_cleanup()
+			except TimeoutError as exc:
+				self.logger.warning(str(exc))
+			raise
+
+	async def _finish_http_cleanup(self, server_task: asyncio.Task) -> None:
+		try:
+			await server_task
+		except Exception as exc:
+			self.logger.warning(f"[MCPManager] Error stopping HTTP server: {exc}")
+		finally:
+			await self._release_resources()
+			self._http_cleanup_task = None
+		self.logger.debug("[MCPManager] HTTP server cleanup complete")
+
+	async def _release_resources(self) -> None:
+		# The HTTP listener and its tool sessions must finish before providers close.
 		for tool_class, tool_instance in self.tool_instances.items():
 			try:
 				await tool_instance.cleanup()
-				self.logger.debug(f"[MCPManager] Cleaned up tool provider: {tool_class.__name__}")
-			except Exception as e:
-				self.logger.warning(
-					f"[MCPManager] Error cleaning tool provider {tool_class.__name__}: {e}"
-				)
+			except Exception as exc:
+				self.logger.warning(f"[MCPManager] Error cleaning tool provider {tool_class.__name__}: {exc}")
 
-		# Clean up client
 		if self.mcp_client:
 			try:
 				await self.mcp_client.__aexit__(None, None, None)
-				self.logger.debug("[MCPManager] Cleaned up MCP client")
-			except Exception as e:
-				self.logger.warning(f"[MCPManager] Error cleaning MCP client: {e}")
+			except Exception as exc:
+				self.logger.warning(f"[MCPManager] Error cleaning MCP client: {exc}")
 
-		# Clean up HTTP server task
-		if self.http_server_task:
-			if not self.http_server_task.done():
-				self.logger.debug(
-					f"[MCPManager] Stopping HTTP server (port={self._server_port})..."
-				)
-				self.http_server_task.cancel()
-				try:
-					await asyncio.wait_for(self.http_server_task, timeout=2.0)
-					self.logger.debug("[MCPManager] HTTP server stopped")
-				except (asyncio.CancelledError, asyncio.TimeoutError):
-					self.logger.debug("[MCPManager] HTTP server stop timeout/cancelled")
-			else:
-				self.logger.debug("[MCPManager] HTTP server task already done")
-
-		# Clear state
 		self.tool_instances = {}
 		self.mcp_server = None
 		self.mcp_client = None
@@ -616,92 +651,7 @@ class MCPManager:
 		self._http_server = None
 		self._server_port = None
 		self._server_url = None
-
-		self.logger.debug("[MCPManager] Partial cleanup completed")
-		self._http_server = None
-		self._server_port = None
-		self._server_url = None
 		self._mode = None
-
-	async def cleanup(self) -> None:
-		"""
-		Clean up all MCP resources.
-
-		This method:
-		1. Cleans up all tool provider instances (e.g., browser sessions)
-		2. Cleans up MCP client (direct mode)
-		3. Stops HTTP server (HTTP mode)
-		4. Clears all state
-
-		Safe to call multiple times.
-		"""
-		if self._mode is None:
-			return
-
-		self.logger.info(f"[MCPManager] Starting cleanup (mode: {self._mode})...")
-
-		# 1. Clean up tool instances first (they may have active resources like browser sessions)
-		if self.tool_instances:
-			for tool_class, tool_instance in self.tool_instances.items():
-				try:
-					await tool_instance.cleanup()
-					self.logger.debug(f"[MCPManager] Tool provider {tool_class.__name__} cleaned up")
-				except Exception as e:
-					self.logger.warning(f"[MCPManager] Error cleaning tool provider {tool_class.__name__}: {e}")
-
-		# 2. Clean up MCP client (direct mode)
-		if self.mcp_client:
-			try:
-				await self.mcp_client.__aexit__(None, None, None)
-				self.logger.debug("[MCPManager] MCP client cleaned up")
-			except Exception as e:
-				self.logger.warning(f"[MCPManager] Error cleaning MCP client: {e}")
-
-		# 3. Stop HTTP server (HTTP mode)
-		if self.http_server_task:
-			try:
-				# Give brief moment for pending requests
-				await asyncio.sleep(0.5)
-
-				if not self.http_server_task.done():
-					try:
-						await asyncio.wait_for(self.http_server_task, timeout=3.0)
-					except asyncio.TimeoutError:
-						self.http_server_task.cancel()
-						try:
-							await asyncio.wait_for(self.http_server_task, timeout=2.0)
-						except asyncio.CancelledError:
-							pass
-						except asyncio.TimeoutError:
-							self.logger.warning("[MCPManager] HTTP server task cancellation timed out")
-					except asyncio.CancelledError:
-						pass
-					except Exception as e:
-						# Suppress "Task group is not initialized" errors during shutdown
-						if "Task group is not initialized" not in str(e):
-							raise
-
-				self.logger.debug("[MCPManager] HTTP server stopped")
-
-			except Exception as e:
-				# Suppress "Task group is not initialized" errors during shutdown
-				if "Task group is not initialized" in str(e):
-					self.logger.debug(f"[MCPManager] Suppressed shutdown error: {e}")
-				else:
-					self.logger.warning(f"[MCPManager] Error stopping HTTP server: {e}")
-
-		# 4. Clear all state
-		self.tool_instances = {}
-		self.mcp_server = None
-		self.mcp_client = None
-		self.http_server_task = None
-		self._http_server = None
-		self._server_port = None
-		self._server_url = None
-		mode = self._mode
-		self._mode = None
-
-		self.logger.info(f"[MCPManager] Cleanup complete (was in {mode} mode)")
 
 	@property
 	def is_setup(self) -> bool:

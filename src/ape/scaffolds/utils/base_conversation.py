@@ -19,6 +19,30 @@ if TYPE_CHECKING:
     from .base_relay import BaseRelaySession
 
 
+def limit_error(usage: 'TokenUsage', turns: int, *, max_turns: Optional[int],
+                cost_limit: Optional[float], token_limit: Optional[int]) -> Optional[Exception]:
+    """The limit that `usage` over `turns` completed requests has reached, as the error that
+    ends the task; None while all three are within bounds.
+
+    The one checkpoint of a CLI scaffold's `ExecutionLimits`, read before each request: the
+    relay calls it before forwarding one, and Claude Code on a subscription, which has no
+    relay, when the SDK reports the next one starting. Checked before rather than after, so
+    the reply that reaches a limit still has its tool calls run, a submission among them.
+    """
+    from ape.llm_clients.config import CostExhaustedError, TokenBudgetExhaustedError
+    from ape.scaffolds.base import MaxTurnsReachedError
+
+    if max_turns is not None and turns >= max_turns:
+        return MaxTurnsReachedError(f"Turn limit reached: {turns}/{max_turns}")
+    if cost_limit is not None and usage.total_cost >= cost_limit:
+        return CostExhaustedError(
+            f"Cost limit exceeded: ${usage.total_cost:.6f} >= ${cost_limit:.6f}")
+    if token_limit is not None and usage.processed_tokens >= token_limit:
+        return TokenBudgetExhaustedError(
+            f"Token limit exceeded: {usage.processed_tokens:,} >= {token_limit:,}")
+    return None
+
+
 class BaseConversationManager(ABC):
     """
     Base Conversation Manager - Abstract conversation control
@@ -43,7 +67,8 @@ class BaseConversationManager(ABC):
         task: 'BaseTask',
         cost_limit: Optional[float] = None,
         logger: Optional['logging.LoggerAdapter'] = None,
-        is_cli_mode: bool = False
+        is_cli_mode: bool = False,
+        token_limit: Optional[int] = None
     ):
         """
         Initialize base conversation manager
@@ -54,10 +79,12 @@ class BaseConversationManager(ABC):
             cost_limit: Cost limit
             logger: Logger instance
             is_cli_mode: Whether in CLI mode
+            token_limit: Processed-token ceiling
         """
         self.config = config
         self.task = task
         self.cost_limit = cost_limit
+        self.token_limit = token_limit
         self.logger = logger or task.logger or create_logger()
         self.is_cli_mode = is_cli_mode
 
@@ -218,15 +245,11 @@ class BaseConversationManager(ABC):
         """
         pass
 
-    @abstractmethod
     def _create_retry_prompt(self) -> str:
-        """
-        Create retry/supplement prompt - must be implemented by subclass
+        """What the CLI is told when its turn ended with nothing submitted."""
+        from ape.scaffolds.prompts import no_submission_prompt
 
-        Returns:
-            str: Retry prompt
-        """
-        pass
+        return no_submission_prompt(self.task.submit_tool_name)
 
     async def run_conversation(self, *args, **kwargs) -> bool:
         """

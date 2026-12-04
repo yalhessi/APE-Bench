@@ -42,7 +42,6 @@ class LeanJudgmentConfig(BaseTaskConfig):
         "get_lean_goal",
         "code_hover",
         "code_goto",
-        "code_references",
     ]
 
 
@@ -763,9 +762,10 @@ async def lean_semantic_evaluation(
         logger.info(f"Starting semantic validation with {num_judges} judges using unified BoN mechanism...")
 
         from ape.orchestration.config import ExecutionConfig
+        from ape.orchestration.models import TaskExecutionSpec
+        from ape.orchestration.subtasks import run_subtasks
         from ape.scaffolds.factory import create_scaffold_config_for_type
-        from ape.orchestration.orchestrator import TaskOrchestrator
-        from ape.tasks.lean_tasks.formal_math.judgment.task import LeanJudgmentTask, LeanJudgmentData
+        from ape.tasks.lean_tasks.formal_math.judgment.task import LeanJudgmentData
 
         if target_workspace is None:
             raise ValueError("target_workspace specification is required for semantic evaluation")
@@ -784,9 +784,13 @@ async def lean_semantic_evaluation(
 
         judge_mode = semantic_config.judge_mode
 
-        judgment_task_config = LeanJudgmentConfig(
-            judge_mode=judge_mode
-        )
+        # The judge's own settings, passed to `run_subtasks` explicitly. Until 2026-10-22 they
+        # were set as `task_config=LeanJudgmentConfig(...)` on the scaffold config, which no
+        # execution path read: every judge ran under the class default whatever `judge_mode`
+        # said (`docs/todo/framework-defects-2026-09.md` §1). Validated here so a bad value
+        # fails in the parent, before any child is scheduled.
+        judgment_task_overrides = LeanJudgmentConfig(judge_mode=judge_mode).model_dump(
+            mode="json", exclude_unset=True)
 
         from ape.llm_clients.config import LLMConfig
         from ape.runtime.factory import create_runtime_config_for_type
@@ -803,54 +807,60 @@ async def lean_semantic_evaluation(
                 max_turns=semantic_config.max_turns,
                 sample_count=num_judges
             ),
-            task_config=judgment_task_config,
             llm_config=LLMConfig(model_name=semantic_config.model),
             runtime_config=judge_runtime_config  # Use semantic_config's runtime
         )
 
-        if parent_attempt_path:
-            subtasks_dir = parent_attempt_path / "subtasks"
-            subtasks_dir.mkdir(parents=True, exist_ok=True)
-            judge_config.runs_base_dir = subtasks_dir
-
-        judge_task = LeanJudgmentTask(judge_data, judge_config)
-
-        judge_runner = TaskOrchestrator(
-            config=judge_config,
-            logger=logger
-        )
-        
+        # One way to run nested work, shared with every other task family: the primitive owns
+        # the subtask directory under the parent's attempt -- which is what keeps each child's
+        # workspace its own -- the reader of what the children did, and the ledger vocabulary.
+        # Three call sites had three conventions, and the divergent one cost a class of
+        # accounting failures.
+        #
+        # The config stays this caller's. It deliberately runs a DIFFERENT model at
+        # `sample_count=num_judges` for its majority vote, and `num_processes` and
+        # `max_concurrency` are its own: a primitive that forced the parent's config on its
+        # children could not serve this, and a primitive only one family can use is not one.
+        # `concurrency=None` and `attempt_path=None` are how that is said.
         logger.info(f"Executing semantic validation with unified BoN ({num_judges} samples)...")
-        judge_results = await judge_runner.run([judge_task])
+        judge_runs, judge_results = await run_subtasks(
+            [TaskExecutionSpec(
+                spec_id="semantic_judge",
+                task_type=LeanJudgmentTask.task_type,
+                task_data=judge_data.model_dump(mode="json"),
+            )],
+            attempt_path=parent_attempt_path,
+            config=judge_config,
+            group="subtasks",
+            logger=logger,
+            concurrency=None,
+            task_config_overrides=judgment_task_overrides,
+        )
 
-        if judge_results.workspace_path:
+        if judge_results is not None and judge_results.workspace_path:
             logger.info(f"Semantic judgment execution completed. Judge results saved to: {judge_results.workspace_path}")
 
-        if not judge_results.task_results:
+        judge_run = judge_runs.get("semantic_judge")
+        aggregated_result = judge_run.result if judge_run else None
+
+        if aggregated_result is None:
+            reason = (judge_run.error or judge_run.outcome.reason) if judge_run else None
+            logger.error(f"Judgment task failed during setup or execution: {reason or 'Unknown error'}")
             return {
                 "success": False,
-                "message": "No judge results received, please retry"
-            }
-
-        aggregated_result = judge_results.task_results[0]
-
-        if not isinstance(aggregated_result, LeanJudgmentResult):
-            logger.error(f"Judgment task failed during setup or execution: {aggregated_result.error or 'Unknown error'}")
-            return {
-                "success": False,
-                "message": f"Judgment task failed: {aggregated_result.error or 'No error details available'}",
+                "message": f"Judgment task failed: {reason or 'No error details available'}",
                 "judgment_conclusion": "negative",
-                "nested_token_usage": judge_results.total_token_usage
+                "nested_token_usage": judge_results.total_token_usage if judge_results else None
             }
         
         logger.info(f"🏁 Unified BoN semantic validation result: {aggregated_result.judgment_conclusion.upper()}")
-        
+
         return {
             "success": aggregated_result.success,
             "message": f"Semantic validation completed with {num_judges} judges",
             "judgment_conclusion": aggregated_result.judgment_conclusion,
             "aggregated_evaluations": aggregated_result.judgment_data,
-            "nested_token_usage": judge_results.total_token_usage
+            "nested_token_usage": judge_results.total_token_usage if judge_results else None
         }
         
     except Exception as e:

@@ -62,11 +62,47 @@ class LeanCodeToolsProvider(BaseToolsProvider, LanguageProviderInterface):
         # Workspace root directory
         self._workspace_root = task.workspaces_dir if task else Path.cwd()
 
+    def _resolve_in_workspace(self, file_path: Path) -> Path:
+        """A workspace-relative path made absolute, the way every other toolkit reads one.
+
+        The tools hand these methods exactly what the agent typed --
+        `target/Mathlib/Topology/MetricSpace/CoveringNumbers.lean` -- and `find_project_path`
+        then walked *up from a relative path*, so it looked for `target/lean-toolchain`
+        beneath the process working directory instead of beneath the task's workspace, found
+        nothing, and raised. Measured across every ladder run: **122 `get_lean_goal` calls,
+        122 failures**, all "Cannot find Lean project". No arm has ever inspected a goal state,
+        and the rung whose whole hypothesis was "inspect the goal before proposing" could not
+        have passed.
+
+        Same rules as `file_system.core._resolve_path`, deliberately: relative joins onto the
+        workspace root, `..` is refused, and an already-absolute path is left alone so callers
+        that resolve for themselves keep working.
+        """
+
+        if file_path.is_absolute():
+            return file_path
+        if ".." in file_path.parts:
+            raise ValueError(
+                f"Parent directory references (..) are not allowed: {file_path}")
+        root = Path(self._workspace_root)
+        resolved = (root / file_path).resolve()
+        if resolved.exists() or not (root / "target").exists():
+            return resolved
+        # A path spelled from the reviewed project's root, `Mathlib/.../X.lean`, which is how
+        # `lean_verify_edit` takes one and how the diff names every file. These tools took
+        # `target/Mathlib/...` and nothing else, so a reviewer using one spelling for both
+        # failed here with "Cannot find Lean project": 7 of 9 hover, goto and goal calls in
+        # three dev runs (2026-10-01). Same file, second spelling.
+        under_target = (root / "target" / file_path).resolve()
+        return under_target if under_target.exists() else resolved
+
     def _ensure_client(self, file_path: Path) -> LeanLSPClient:
         """Ensure LSP client is initialized"""
         project_path = find_project_path(file_path)
         if not project_path:
-            raise ValueError(f"Cannot find Lean project for {file_path}")
+            raise FileNotFoundError(
+                f"No Lean project contains {file_path}. A reviewed file is `Mathlib/.../X.lean` "
+                "(or `target/Mathlib/.../X.lean`); your own files are `scratch/...`.")
 
         if self._project_path != project_path:
             if self._client:
@@ -202,6 +238,7 @@ class LeanCodeToolsProvider(BaseToolsProvider, LanguageProviderInterface):
     ) -> Dict[str, Any]:
         """Implement hover interface"""
         try:
+            file_path = self._resolve_in_workspace(file_path)
             client = self._ensure_client(file_path)
             rel_path = self._get_relative_path(file_path)
 
@@ -212,16 +249,22 @@ class LeanCodeToolsProvider(BaseToolsProvider, LanguageProviderInterface):
             if not position:
                 return {
                     "success": False,
-                    "error": f"Cannot find '{content_snippet}' at line {line}"
+                    "error": f"Cannot find '{content_snippet}' at line {line}",
+                    "outcome": "invalid_request",
                 }
 
             line_idx, char_idx = position
             hover_result = client.get_hover(rel_path, line_idx, char_idx)
 
             if not hover_result or not hover_result.get("contents"):
+                # The server answered, with nothing: not a failure of the tool, and the agent
+                # has to be able to tell the two apart.
                 return {
                     "success": False,
-                    "error": "No hover information available"
+                    "outcome": "no_result",
+                    "error": ("Lean ran and has no hover information at this position (often a "
+                              "keyword, whitespace or a comment). This is not a tool failure; "
+                              "try the identifier itself as the snippet.")
                 }
 
             hover_info = hover_result["contents"].get("value", "")
@@ -246,7 +289,8 @@ class LeanCodeToolsProvider(BaseToolsProvider, LanguageProviderInterface):
 
         except Exception as e:
             self.logger.error(f"Lean hover error: {e}")
-            return {"success": False, "error": str(e)}
+            return {"success": False, "error": str(e),
+                    "outcome": "invalid_request" if isinstance(e, (FileNotFoundError, ValueError)) else "tool_error"}
 
     async def goto(
         self,
@@ -256,6 +300,7 @@ class LeanCodeToolsProvider(BaseToolsProvider, LanguageProviderInterface):
     ) -> Dict[str, Any]:
         """Implement goto interface"""
         try:
+            file_path = self._resolve_in_workspace(file_path)
             client = self._ensure_client(file_path)
             rel_path = self._get_relative_path(file_path)
 
@@ -266,7 +311,8 @@ class LeanCodeToolsProvider(BaseToolsProvider, LanguageProviderInterface):
             if not position:
                 return {
                     "success": False,
-                    "error": f"Cannot find '{content_snippet}' at line {line}"
+                    "error": f"Cannot find '{content_snippet}' at line {line}",
+                    "outcome": "invalid_request",
                 }
 
             line_idx, char_idx = position
@@ -305,11 +351,13 @@ class LeanCodeToolsProvider(BaseToolsProvider, LanguageProviderInterface):
 
         except Exception as e:
             self.logger.error(f"Lean goto error: {e}")
-            return {"success": False, "error": str(e)}
+            return {"success": False, "error": str(e),
+                    "outcome": "invalid_request" if isinstance(e, (FileNotFoundError, ValueError)) else "tool_error"}
 
     async def diagnostics(self, file_path: Path) -> Dict[str, Any]:
         """Implement diagnostics interface"""
         try:
+            file_path = self._resolve_in_workspace(file_path)
             client = self._ensure_client(file_path)
             rel_path = self._get_relative_path(file_path)
 
@@ -331,7 +379,8 @@ class LeanCodeToolsProvider(BaseToolsProvider, LanguageProviderInterface):
 
         except Exception as e:
             self.logger.error(f"Lean diagnostics error: {e}")
-            return {"success": False, "error": str(e)}
+            return {"success": False, "error": str(e),
+                    "outcome": "invalid_request" if isinstance(e, (FileNotFoundError, ValueError)) else "tool_error"}
 
     # async def references(
     #     self,
@@ -394,6 +443,7 @@ class LeanCodeToolsProvider(BaseToolsProvider, LanguageProviderInterface):
     ) -> Dict[str, Any]:
         """Lean-specific: Get proof goals"""
         try:
+            file_path = self._resolve_in_workspace(file_path)
             client = self._ensure_client(file_path)
             rel_path = self._get_relative_path(file_path)
 
@@ -402,7 +452,8 @@ class LeanCodeToolsProvider(BaseToolsProvider, LanguageProviderInterface):
             lines = file_content.splitlines()
 
             if line < 1 or line > len(lines):
-                return {"success": False, "error": f"Line {line} out of range"}
+                return {"success": False, "error": f"Line {line} out of range",
+                        "outcome": "invalid_request"}
 
             line_idx = line - 1
             line_context = lines[line_idx]
@@ -413,7 +464,8 @@ class LeanCodeToolsProvider(BaseToolsProvider, LanguageProviderInterface):
                 if not position:
                     return {
                         "success": False,
-                        "error": f"Cannot find '{content_snippet}' at line {line}"
+                        "error": f"Cannot find '{content_snippet}' at line {line}",
+                        "outcome": "invalid_request",
                     }
 
                 _, char_idx = position
@@ -441,7 +493,8 @@ class LeanCodeToolsProvider(BaseToolsProvider, LanguageProviderInterface):
 
         except Exception as e:
             self.logger.error(f"Lean get_goal error: {e}")
-            return {"success": False, "error": str(e)}
+            return {"success": False, "error": str(e),
+                    "outcome": "invalid_request" if isinstance(e, (FileNotFoundError, ValueError)) else "tool_error"}
 
     # ========== Register Lean-specific tools ==========
 
@@ -457,7 +510,9 @@ class LeanCodeToolsProvider(BaseToolsProvider, LanguageProviderInterface):
 
 **Returns**: Current proof state (goals list)""")
             async def get_lean_goal(
-                file_path: Annotated[str, Field(description="Workspace file path (e.g., scratch/theorem.lean)")],
+                file_path: Annotated[str, Field(description=(
+                    "The file: a reviewed file as `Mathlib/.../X.lean` (the same spelling "
+                    "`lean_verify_edit` takes), or one of your own as `scratch/...`"))],
                 line: Annotated[int, Field(description="Line number (1-indexed)", ge=1)],
                 content: Annotated[
                     Optional[str],

@@ -94,7 +94,13 @@ class BaseCodeToolsProvider(BaseToolsProvider):
         "code_hover",
         "code_goto",
         # "code_check",
-        "code_references",
+        # `code_references` is listed in the class docstring above and its registration
+        # below is commented out, so it is never added to the MCP schema and no model has
+        # ever been able to call it (measured: 0 attempts across a full 11-PR run). Listing
+        # it here only implied a capability that does not exist — the Lean provider's own
+        # `references()` is commented out too, so enabling it would route to a missing
+        # method. Restore both together, or not at all.
+        # "code_references",
     ]
 
     def __init__(
@@ -170,17 +176,25 @@ class BaseCodeToolsProvider(BaseToolsProvider):
 
 **Returns**: Type information, documentation, diagnostics at position""")
             async def code_hover(
-                file_path: Annotated[str, Field(description="Workspace file path (e.g., scratch/file.lean)")],
+                file_path: Annotated[str, Field(description=(
+                    "The file: a reviewed file as `Mathlib/.../X.lean` (the same spelling "
+                    "`lean_verify_edit` takes), or one of your own as `scratch/...`"))],
                 line: Annotated[int, Field(description="Line number (1-indexed)", ge=1)],
                 content: Annotated[str, Field(description="Unique content snippet on that line to identify position")]
             ) -> Dict[str, Any]:
                 """Get code hover information (routed to appropriate language provider)"""
                 try:
                     provider = self._route_to_provider(Path(file_path))
-                    return await provider.hover(Path(file_path), line, content)
+                    result = await provider.hover(Path(file_path), line, content)
+                    self._record_task_tool_trace(
+                        "code_hover",
+                        file_path=file_path,
+                        line=line,
+                    )
+                    return result
                 except Exception as e:
                     self.logger.error(f"code_hover error: {e}")
-                    return {"success": False, "error": str(e)}
+                    return {"success": False, "error": str(e), "outcome": "tool_error"}
 
         if "code_goto" in enabled_tools:
             @mcp.tool(description=f"""Jump to definition of a symbol.
@@ -189,17 +203,25 @@ class BaseCodeToolsProvider(BaseToolsProvider):
 
 **Returns**: Definition locations with file path, line, content""")
             async def code_goto(
-                file_path: Annotated[str, Field(description="Workspace file path")],
+                file_path: Annotated[str, Field(description=(
+                    "The file: a reviewed file as `Mathlib/.../X.lean` (the same spelling "
+                    "`lean_verify_edit` takes), or one of your own as `scratch/...`"))],
                 line: Annotated[int, Field(description="Line number where symbol appears (1-indexed)", ge=1)],
                 content: Annotated[str, Field(description="Symbol name or unique snippet to identify")]
             ) -> Dict[str, Any]:
                 """Jump to definition (routed to appropriate language provider)"""
                 try:
                     provider = self._route_to_provider(Path(file_path))
-                    return await provider.goto(Path(file_path), line, content)
+                    result = await provider.goto(Path(file_path), line, content)
+                    self._record_task_tool_trace(
+                        "code_goto",
+                        file_path=file_path,
+                        line=line,
+                    )
+                    return result
                 except Exception as e:
                     self.logger.error(f"code_goto error: {e}")
-                    return {"success": False, "error": str(e)}
+                    return {"success": False, "error": str(e), "outcome": "tool_error"}
 
 #         if "code_check" in enabled_tools:
 #             @mcp.tool(description=f"""Check file for errors and warnings.

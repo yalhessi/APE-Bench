@@ -20,13 +20,14 @@ Configuration priority: CLI overrides > YAML > Pydantic defaults
 
 import argparse
 import asyncio
-import importlib
 from pathlib import Path
 from typing import Optional, Dict, Any, TYPE_CHECKING
 
 from .config import ClaudeCodeConfig
+from ape.scaffolds.skills import normalize_skills_config_paths
 from ape.utils import load_yaml, parse_cli_args, deep_merge, create_logger
 from ape.orchestration.orchestrator import run_orchestrator_from_file
+from ape.tasks.base import import_task_modules, merge_task_modules
 
 if TYPE_CHECKING:
     import logging
@@ -76,26 +77,28 @@ def main(
     if logger is None:
         logger = create_logger()
 
-    # Import task modules
-    if task_modules:
-        for module_path in task_modules:
-            try:
-                importlib.import_module(module_path)
-                logger.info(f"Imported task module: {module_path}")
-            except ImportError as e:
-                logger.error(f"Failed to import task module '{module_path}': {e}")
-                raise
-
     # Build configuration: YAML + CLI overrides
     config_dict = load_yaml(config_path) if config_path else {}
+    if config_path:
+        normalize_skills_config_paths(
+            config_dict,
+            base_dir=config_path.expanduser().resolve().parent,
+        )
     if cli_overrides:
+        normalize_skills_config_paths(cli_overrides, base_dir=Path.cwd())
         config_dict = deep_merge(config_dict, cli_overrides)
+    if task_modules:
+        # Into the config, so the workers that rebuild these tasks import them too.
+        execution = config_dict.setdefault("execution", {})
+        execution["task_modules"] = merge_task_modules(
+            execution.get("task_modules") or [], task_modules)
 
     # Extract task_config overrides
     task_config_overrides = config_dict.pop('task_config', {})
 
     # Create scaffold configuration
     scaffold_config = ClaudeCodeConfig.model_validate(config_dict)
+    import_task_modules(scaffold_config.execution.task_modules)
 
     logger.info(f"Starting Claude Code scaffold | tasks: {tasks_file}")
 

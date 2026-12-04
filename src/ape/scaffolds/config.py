@@ -4,9 +4,11 @@ Base Scaffold Configuration Module.
 Provides Pydantic configuration models for all scaffold types.
 """
 
-from typing import Any, Optional, Dict
+from typing import Any, Dict, Literal, Optional
 from pathlib import Path
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+import importlib
+
+from pydantic import BaseModel, ConfigDict, Field, field_serializer, field_validator
 from ape.orchestration.config import ExecutionConfig
 from ape.tasks.base import BaseTaskConfig
 from ape.llm_clients.config import LLMConfig
@@ -17,6 +19,11 @@ from ape.toolkits.file_system.config import FileSystemToolConfig
 from ape.runtime.local.runtime import LocalRuntimeConfig
 from ape.runtime.base import RuntimeConfig
 from ape.utils.project import PROJECT_ROOT
+from ape.scaffolds.skills import SkillsConfig
+
+
+#: The key under which a serialized task config names its own class (see `BaseScaffoldConfig`).
+TASK_CONFIG_CLASS_KEY = "__task_config_class__"
 
 
 class BaseToolsConfig(BaseModel):
@@ -60,18 +67,73 @@ class BaseScaffoldConfig(BaseModel):
     mcp_server_name: str = ""  # MCP server name prefix for tool name generation (e.g., "mcp__core__", "lean-research__"), empty means no prefix
 
     # Execution configuration
-    execution: ExecutionConfig = ExecutionConfig()
+    execution: ExecutionConfig = Field(default_factory=ExecutionConfig)
 
     # Task configuration
     task_config: Optional[BaseTaskConfig] = None
     # Task config overrides passed from CLI/YAML (persisted for runtime task rebuild)
     task_config_overrides: Optional[Dict[str, Any]] = None
 
+    @field_serializer("task_config")
+    def _serialize_task_config(self, value: Optional[BaseTaskConfig], info):
+        """A concrete task config crosses the worker boundary as itself, not as its base class.
+
+        The field is annotated `BaseTaskConfig`, and pydantic serializes a field by its
+        annotation: a `LeanJudgmentConfig(judge_mode=...)` dumped as two base fields, the worker
+        validated those back into a bare `BaseTaskConfig`, and every subclass setting was gone
+        with no warning. So the dump names its class, and the validator below restores it.
+        Only explicitly set fields are written, so a field left at its default stays a default.
+        """
+
+        if value is None:
+            return None
+        cls = type(value)
+        payload = value.model_dump(mode=info.mode, exclude_unset=True)
+        return {TASK_CONFIG_CLASS_KEY: f"{cls.__module__}:{cls.__qualname__}", **payload}
+
+    @field_validator("task_config", mode="before")
+    @classmethod
+    def _restore_task_config(cls, value: Any) -> Any:
+        """The inverse of `_serialize_task_config`; an untagged dict validates as before."""
+
+        if isinstance(value, dict) and TASK_CONFIG_CLASS_KEY in value:
+            payload = dict(value)
+            module_name, _, qualname = payload.pop(TASK_CONFIG_CLASS_KEY).partition(":")
+            target: Any = importlib.import_module(module_name)
+            for part in qualname.split("."):
+                target = getattr(target, part)
+            if not (isinstance(target, type) and issubclass(target, BaseTaskConfig)):
+                raise ValueError(f"{module_name}:{qualname} is not a task config class")
+            return target.model_validate(payload)
+        return value
+
+    # Managed agent skills
+    skills: SkillsConfig = Field(default_factory=SkillsConfig)
+
     # LLM configuration
-    llm_config: LLMConfig = LLMConfig()
+    llm_config: LLMConfig = Field(default_factory=LLMConfig)
+
+    #: The preamble a batch session opens with (`ape.scaffolds.prompts.BATCH_PREAMBLES`).
+    #: "standard" is what every run before 2026-10-01 saw; "plain" drops its imperatives (text
+    #: "accomplishes NOTHING", batch every call, submit only when "COMPLETED and VALIDATED") for
+    #: a task whose own contract says how to work. Part of the scaffold config, so of the plan.
+    #: On the base, with `workspace_environment`, since 2026-10-01: every scaffold builds
+    #: its first message from the same preamble (APE-Agent as its system message, Claude
+    #: Code and Codex in their first user message), so a contract condition that sets
+    #: them means the same text under each harness. The default stays "standard" although the
+    #: best Claude results ran without it and gpt's recall did not move when it was dropped
+    #: (dev, 2-3 of 23 either way): 127 of the 135 review configs inherit the default
+    #: (2026-10-05) and have runs under their names, so flipping it would change what each
+    #: of them means. A new review config sets "plain", or extends one that does.
+    batch_preamble: Literal["standard", "plain"] = "standard"
+
+    #: False drops the system prompt's `<environment>` section (scratch as a place for "rapid
+    #: iteration and experimentation", target as the verification library) unless it carries
+    #: blocked-path notes. True, the default, is every run before 2026-10-01.
+    workspace_environment: bool = True
 
     # Tools configuration
-    tools_config: BaseToolsConfig = BaseToolsConfig()
+    tools_config: BaseToolsConfig = Field(default_factory=BaseToolsConfig)
 
     # Runtime configuration (supports any RuntimeConfig subclass)
     # Uses Any to preserve actual type during serialization/deserialization

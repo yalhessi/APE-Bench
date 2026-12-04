@@ -19,7 +19,8 @@ from typing import Dict, Any, List, Optional, Tuple, TYPE_CHECKING
 from ape.utils.logging import create_logger
 from .utils import (
     generate_unified_diff, generate_word_diff, search_content_with_timeout,
-    add_line_numbers, resolve_search_paths, calculate_relative_path,
+    grep_candidate_files_async,
+    add_line_numbers, resolve_search_paths, calculate_relative_path, walk_workspace_files,
     validate_file_exists_and_is_file,
     check_file_size_limit, read_file_content_safe, apply_line_range_to_content,
     get_default_config_values,
@@ -83,9 +84,46 @@ class FileSystemProvider:
         if not self.workspaces_dir.exists():
             raise FileNotFoundError(f"Workspaces directory does not exist: {self.workspaces_dir}")
 
+        # The file list of a search path, walked once per attempt.
+        #
+        # A workspace's `target/` is a symlink farm over a content-addressed, read-only
+        # snapshot: between this provider's construction and its disposal the set of files in
+        # it does not change unless *this* provider writes one. Resolving it per call was the
+        # single worst thing `content_search` did under concurrency, and not because of the
+        # disk -- the walk is Python holding the GIL, so it does not parallelise at all.
+        # Measured over Mathlib's 7,435 files, one walk per concurrent search:
+        #
+        #     searches     1       4       8      16
+        #     walk      0.16s   0.84s   1.66s   3.01s      <- 16x the work, 16x the time
+        #     grep      0.68s   0.92s   1.26s   2.15s      <- 16x the work, 3.2x the time
+        #
+        # grep is a subprocess and scales; the walk is the part that cannot. Caching it is
+        # what makes raising nested concurrency worth anything.
+        #
+        # Only creating or deleting a file can invalidate this -- an edit changes content,
+        # and content is re-read by grep on every search -- so the writers below drop it.
+        self._search_path_cache: Dict[Tuple[str, bool], List[Path]] = {}
+
         self.logger.info(f"FileSystemProvider initialized")
         self.logger.info(f"  Workspaces directory: {self.workspaces_dir}")
         self.logger.info(f"  CLI mode: {is_cli_mode}")
+
+    async def _files_under(self, search_path: Path, recursive: bool) -> List[Path]:
+        """`resolve_search_paths`, memoised for this attempt. See `_search_path_cache`."""
+
+        key = (str(search_path), recursive)
+        cached = self._search_path_cache.get(key)
+        if cached is not None:
+            return cached
+        resolved = await asyncio.to_thread(
+            resolve_search_paths, search_path, self.workspaces_dir, recursive, self.logger)
+        self._search_path_cache[key] = resolved
+        return resolved
+
+    def _invalidate_search_paths(self) -> None:
+        """Called by every writer: a created or removed file changes what a search must walk."""
+
+        self._search_path_cache.clear()
     
     def _get_language_provider(self, file_path: Path):
         """Get language provider for file extension through code provider."""
@@ -307,28 +345,43 @@ class FileSystemProvider:
                     timeout = default_timeout
 
             # Parse search path relative to workspaces_dir
-            files_to_search = await asyncio.to_thread(
-                resolve_search_paths,
-                search_path,
-                self.workspaces_dir,
-                recursive,
-                self.logger
-            )
-            
+            files_to_search = await self._files_under(search_path, recursive)
+
             if not files_to_search:
+                # A bad path, not a search that matched nothing: say so, or the two negatives
+                # read alike (2026-09-30: at least 13 such calls on six gpt runs, beside 187
+                # searches that ran and matched nothing).
                 return {
                     "success": False,
-                    "error": f"No files found for path: {search_path}"
+                    "outcome": "invalid_request",
+                    "error": (f"Nothing was searched: no files under `{search_path}` in the "
+                              "workspace. Check the path; this is not a search that found no "
+                              "matches.")
                 }
             
             results = []
             count = 0
-            
+            scanned = 0
+            truncated = False
+
+            # Which files are worth opening. `None` means grep could not answer, and then
+            # every file is opened exactly as before. This prefilters the *I/O*, not the
+            # iteration: the loop still walks the whole search space, so `files_scanned` and
+            # `files_available` keep counting the census they have always counted. A file grep
+            # excludes is one it has proved holds no matching line, so skipping the read
+            # cannot change `results`.
+            candidates = await grep_candidate_files_async(
+                content_pattern, files_to_search, use_regex=use_regex, logger=self.logger)
+
             for file_path in files_to_search:
                 if count >= max_results:
+                    truncated = True
                     break
-                
-                
+                scanned += 1
+
+                if candidates is not None and str(file_path) not in candidates:
+                    continue
+
                 # Check file size limit
                 max_size = self.fs_config.performance.max_file_size_for_content_search
                 if max_size and check_file_size_limit(file_path, max_size, file_path):
@@ -369,10 +422,27 @@ class FileSystemProvider:
                 })
                 count += 1
             
-            return {
+            # How much of the search space this answer covers. Without it the caller cannot
+            # tell a census from a sample: a capped search over a partial tree returned a
+            # handful of files and read as "the convention is not there". The verifier path
+            # already refuses to read a population from a partial tree (`analysis/evidence.py`,
+            # "a 2% sample that still clears MIN_SUPPORT"); the search tool now says so too.
+            report = {
                 "success": True,
-                "results": results
+                "results": results,
+                "files_available": len(files_to_search),
+                "files_scanned": scanned,
+                "files_with_matches": count,
+                "truncated": truncated,
             }
+            if truncated:
+                report["note"] = (
+                    f"Stopped at the file limit ({max_results}) after scanning {scanned} of "
+                    f"{len(files_to_search)} files. These results are a SAMPLE, not a census: "
+                    f"do not read a count or a prevalence off them. Narrow the pattern or the "
+                    f"path, or raise `limit`, before concluding how common something is."
+                )
+            return report
             
         except Exception as e:
             self.logger.error(f"Error searching file content: {traceback.format_exc()}")
@@ -412,28 +482,24 @@ class FileSystemProvider:
             if not resolved_path.exists():
                 return {
                     "success": False,
-                    "error": f"Directory not found: {directory_path}"
+                    "outcome": "invalid_request",
+                    "error": f"Nothing was searched: directory not found: {directory_path}"
                 }
 
             if not resolved_path.is_dir():
                 return {
                     "success": False,
-                    "error": f"Path is not a directory: {directory_path}"
+                    "outcome": "invalid_request",
+                    "error": f"Nothing was searched: path is not a directory: {directory_path}"
                 }
             
             results = []
             count = 0
+            truncated = False
             
-            # File traversal
-            if recursive:
-                file_iter = resolved_path.rglob('*')
-            else:
-                file_iter = resolved_path.iterdir()
-            
-            for file_path in file_iter:
-                if count >= max_results:
-                    break
-                
+            # Same traversal as content_search: symlinked directories are descended and
+            # hidden ones skipped, so a workspace overlay does not silently hide the corpus.
+            for file_path in walk_workspace_files(resolved_path, recursive):
                 if not file_path.is_file():
                     continue
                 
@@ -447,9 +513,16 @@ class FileSystemProvider:
                     # File not in workspace, skip
                     continue
 
-                # Use fnmatch for glob pattern matching
-                if not fnmatch.fnmatch(relative_str, pattern):
+                # The pattern matches the file's name or its workspace path. Matched against the
+                # path alone, `Basic.lean` found nothing anywhere, and said so as an ordinary
+                # empty result -- the same "ran and found nothing" a real absence returns.
+                if not (fnmatch.fnmatch(file_path.name, pattern)
+                        or fnmatch.fnmatch(relative_str, pattern)):
                     continue
+
+                if count >= max_results:
+                    truncated = True
+                    break
 
                 # Add to results (calculate relative path from workspaces_dir)
                 relative_path = calculate_relative_path(file_path, self.workspaces_dir)
@@ -459,14 +532,20 @@ class FileSystemProvider:
                 })
                 count += 1
             
-            return {
+            response = {
                 "success": True,
-                "results": results
+                "results": results,
+                "truncated": truncated,
             }
+            if truncated:
+                response["note"] = (f"More files match than the {max_results} listed; narrow the "
+                                    "pattern or the directory.")
+            return response
             
         except Exception as e:
             self.logger.error(f"Error searching files by pattern: {traceback.format_exc()}")
-            return {"success": False, "error": f"File pattern search error: {traceback.format_exc()}"}
+            return {"success": False, "outcome": "tool_error",
+                    "error": f"File pattern search error: {traceback.format_exc()}"}
     
     async def file_write(self,
                         file_path: Path,
@@ -490,6 +569,8 @@ class FileSystemProvider:
             Operation result dictionary
         """
         try:
+            # A write may create a file, and the search cache is a list of files.
+            self._invalidate_search_paths()
             # Resolve path
             success, resolved_path, error_msg = self._resolve_path(file_path)
             if not success:
@@ -619,6 +700,9 @@ class FileSystemProvider:
             - modified_content: Modified content (only when show_modified_content=True)
         """
         try:
+            # Derived mode and the read-only fallback both create a new file, so this is a
+            # writer for cache purposes even when the edit itself is in place.
+            self._invalidate_search_paths()
             if show_modified_content is None:
                 show_modified_content = self.fs_config.show_modified_content
             # Standardize edits parameter: None and [] are equivalent

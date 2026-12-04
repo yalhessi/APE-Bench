@@ -13,10 +13,14 @@ from tenacity import retry, stop_after_attempt, wait_exponential, wait_random, w
 
 from ape.utils.logging import create_logger
 
-from .config import LLMConfig, LLMProvider, ProviderError, ContextLengthExceededError, MalformedResponseError
+from .config import (
+    LLMConfig, LLMProvider, ProviderError, ContextLengthExceededError, MalformedResponseError,
+    RequestRejectedError)
 from .models import ConversationSession, ConversationNode, TokenUsage, ContentBlock
-from .adapters import ResponseProcessor, StreamingProcessor, MessageFormatter
-from .providers import BaseProvider
+from .adapters import ResponseProcessor, StreamingProcessor, MessageFormatter, OpenAIMessageFormatter
+from .providers import (
+    BaseProvider, ElmProvider, ElmResponsesProvider, LocalProvider, OpenAIProvider,
+    OpenAIResponsesProvider)
 from .logger import LLMLogger
 
 if TYPE_CHECKING:
@@ -34,11 +38,53 @@ class LLMClient:
 
         self.response_processor = ResponseProcessor(logger=self.logger)
         self.streaming_processor = StreamingProcessor(logger=self.logger, llm_logger=self.llm_logger)
-        self.message_formatter = MessageFormatter()
+        self.message_formatter = self._create_message_formatter()
+
+    #: Provider implementation and message format, per provider.
+    #:
+    #: A table rather than a chain of `if`s because the fallback is a trap: `BaseProvider`
+    #: puts the key in the query string (`?ak=`) and has no default endpoint, so a provider
+    #: that is merely *missing* from this mapping does not fail loudly -- it POSTs to the
+    #: literal URL "None?ak=<key>" and logs the first 100 characters of it. Anything
+    #: OpenAI-compatible belongs on the OpenAI row.
+    #: LOCAL takes the plain `MessageFormatter`, which keeps an assistant turn's
+    #: `reasoning_content`; `OpenAIMessageFormatter` rebuilds each message from an allowlist
+    #: that omits it. Both models served locally render the thinking of every assistant turn
+    #: since the last user message (DeepSeek-V4.1's encoder whenever tools are defined;
+    #: Qwen3.5's template after `last_query_index`), and vLLM accepts the field. On the
+    #: OpenAI formatter every turn's thinking was discarded and re-derived: DeepSeek's
+    #: high-effort sessions ran ~8k thinking tokens a turn against a prompt that held none of
+    #: it (2026-10-07, iter_ds41_contract2_high_rep1: 189k generated over 21 turns, the
+    #: 21st prompt 56.5k).
+    _PROVIDER_IMPLEMENTATIONS = {
+        LLMProvider.OPENAI: (OpenAIProvider, OpenAIMessageFormatter),
+        LLMProvider.ELM: (ElmProvider, OpenAIMessageFormatter),
+        LLMProvider.LOCAL: (LocalProvider, MessageFormatter),
+    }
+
+    def _implementation(self):
+        """The provider class and message formatter for this config.
+
+        `openai_api: responses` takes the plain `MessageFormatter`, which keeps an assistant
+        message's `signature` -- where carried-over reasoning items travel -- and which
+        `OpenAIMessageFormatter` drops. `LLMConfig` refuses the field for anything but an
+        OpenAI model, direct or through ELM; the two differ only in the address.
+        """
+        if self.config.openai_api == "responses":
+            return (ElmResponsesProvider if self.config.provider_type is LLMProvider.ELM
+                    else OpenAIResponsesProvider), MessageFormatter
+        return self._PROVIDER_IMPLEMENTATIONS.get(
+            self.config.provider_type, (BaseProvider, MessageFormatter))
 
     def _create_provider(self):
         """Create provider instance based on configuration."""
-        return BaseProvider(self.config, self.logger, self.llm_logger)
+        provider_class, _ = self._implementation()
+        return provider_class(self.config, self.logger, self.llm_logger)
+
+    def _create_message_formatter(self):
+        """Create message formatter instance based on configuration."""
+        _, formatter_class = self._implementation()
+        return formatter_class()
 
     async def __aenter__(self):
         """Enter async context manager."""
@@ -114,7 +160,8 @@ class LLMClient:
                     retry_state.outcome.exception() and (
                         isinstance(retry_state.outcome.exception(), ContextLengthExceededError) or
                         isinstance(retry_state.outcome.exception(), MalformedResponseError) or
-                        isinstance(retry_state.outcome.exception(), StreamingInterruptedError)
+                        isinstance(retry_state.outcome.exception(), StreamingInterruptedError) or
+                        isinstance(retry_state.outcome.exception(), RequestRejectedError)
                     )
                 ) else True
             ),
@@ -168,10 +215,18 @@ class LLMClient:
                 )
                 return nodes, usage, raw_response
                     
-            except (MalformedResponseError, ContextLengthExceededError, StreamingInterruptedError) as e:
+            except (MalformedResponseError, ContextLengthExceededError, StreamingInterruptedError,
+                    RequestRejectedError) as e:
                 elapsed_time = time.time() - start_time
 
-                if isinstance(e, StreamingInterruptedError):
+                if isinstance(e, RequestRejectedError):
+                    self.logger.error(
+                        f"RequestRejectedError occurred - "
+                        f"elapsed: {elapsed_time:.2f}s, "
+                        f"error: {str(e)} "
+                        f"(will not retry)"
+                    )
+                elif isinstance(e, StreamingInterruptedError):
                     self.logger.info(
                         f"Streaming interrupted by user - "
                         f"elapsed: {elapsed_time:.2f}s"

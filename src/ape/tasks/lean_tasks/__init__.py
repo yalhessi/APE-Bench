@@ -7,6 +7,9 @@ All Lean task implementations are organized into:
   - judgment/
 - utils.py: Utility functions for Lean tasks
 - base.py: BaseLeanTask and BaseLeanTaskData base classes
+
+Task families outside this package (e.g. `ape_review`) register themselves with
+`ape.tasks.base.register_task` and are loaded through `ExecutionConfig.task_modules`.
 """
 
 from .base import BaseLeanTask, BaseLeanTaskData

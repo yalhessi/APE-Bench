@@ -2,7 +2,10 @@
 
 import asyncio
 import contextvars
+import inspect
+import json
 import multiprocessing as mp
+import os
 import random
 import threading
 import traceback
@@ -13,12 +16,26 @@ from typing import Any, Dict, Optional, Union, Tuple
 
 from ape.scaffolds.base import ScaffoldTerminationReason, ScaffoldTerminationResult
 from ape.scaffolds.config import BaseScaffoldConfig
-from ape.tasks.base import BaseTaskResult, get_task_class
+from ape.tasks.base import (
+    BaseTaskResult, get_task_class, import_task_modules, result_counts_as_pass,
+)
 from ape.utils.logging import create_logger
 
 from .config import EarlyStopMode
-from .models import Attempt, ExecutionStatus, OrchestratorProgress, Sample, make_sample_id
+from .models import (
+    Attempt, ExecutionStatus, OrchestratorProgress, Sample, make_sample_id,
+    task_execution_limits,
+)
 from .persistence import ProgressManager, TaskStorage, append_to_jsonl, print_progress
+
+#: Created atomically, inside the aggregation lock, by the one worker that publishes a task's result;
+#: removed once `task_result.json`, its `aggregated_results.jsonl` row and `task_outcome.json` are
+#: written. The writes cannot happen under the lock itself -- in single-process async mode another
+#: coroutine waiting on a held thread lock blocks the thread -- so without the claim, two workers
+#: finishing a task's last samples together could both pass the lock's double-check and both
+#: publish. One left behind by a killed process is stale at the next start, and
+#: `TaskOrchestrator._reconcile_interrupted` finishes the publication.
+AGGREGATION_CLAIM = "task_result.claim"
 
 
 class SampleWorker:
@@ -36,6 +53,7 @@ class SampleWorker:
         orchestrator_start_time: datetime,
         sample_queue: Optional[Union[mp.Queue, asyncio.Queue]] = None,
         logger=None,
+        progress_callback=None,
     ):
         self.config = config
         self.scaffold_type = scaffold_type
@@ -47,6 +65,7 @@ class SampleWorker:
         self.orchestrator_start_time = orchestrator_start_time
         self.sample_queue = sample_queue
         self.logger = logger or create_logger()
+        self.progress_callback = progress_callback
 
         self.progress_manager = ProgressManager(config.execution.get_progress_path(orchestrator_dir))
         self.tasks_dir = config.execution.get_tasks_path(orchestrator_dir)
@@ -86,6 +105,7 @@ class SampleWorker:
             await storage.save_sample(sample)
 
         # === 2. Prepare attempt ===
+        limits = task_execution_limits(task_data, self.config.execution)
         current_attempt = sample.current_attempt
         if not current_attempt or current_attempt.status.is_terminal() or current_attempt.status.is_system_error():
             # Need to create new attempt
@@ -94,8 +114,9 @@ class SampleWorker:
                 path=storage.get_attempt_path(sample_idx, len(sample.attempts) + 1),
                 status=ExecutionStatus.PENDING,
                 created_at=datetime.now(),
-                max_turns=self.config.execution.max_turns,
-                cost_limit=self.config.execution.sample_max_cost,
+                max_turns=limits.max_turns,
+                cost_limit=limits.billed_cost_limit,
+                token_limit=limits.token_limit,
             )
             sample.attempts.append(attempt)
         else:
@@ -124,6 +145,10 @@ class SampleWorker:
         if job["early_stop_mode"] != EarlyStopMode.DISABLED.value:
             early_stop_event = self.early_stop_events.get(task_id)
 
+        # Whether this pass ran the task at all, and whether it ended by cancellation: an
+        # attempt that ran and came back with no usage spent an amount nobody recorded.
+        executed = cancelled = False
+
         # Check if early stop is already triggered before execution
         if early_stop_event and early_stop_event.is_set():
             self.logger.info("Sample %s: early stop already triggered, skipping execution", sample.sample_id)
@@ -145,6 +170,7 @@ class SampleWorker:
         else:
             # Execute task with early stop monitoring
             # Early stop is handled by concurrent monitoring at orchestration layer
+            executed = True
             try:
                 # Execute with monitoring - can be cancelled if early stop is triggered
                 result, termination = await self._execute_with_early_stop_monitoring(
@@ -157,6 +183,7 @@ class SampleWorker:
             except asyncio.CancelledError:
                 # Task was cancelled due to early stop
                 self.logger.info("Sample %s: cancelled due to early stop", sample.sample_id)
+                cancelled = True
                 result = BaseTaskResult(
                     task_id=task_data.get('task_id', 'unknown'),
                     global_index=task_data.get('global_index', 'unknown'),
@@ -200,14 +227,37 @@ class SampleWorker:
             attempt.completed_at = datetime.now()
 
         attempt.result = result if result and result.success else None
-        attempt.error_message = result.error if result else None
+        # A task that raised has no result, and the except branch above has already written
+        # its traceback here. Until 2026-10-22 this line then set the message to None, so no
+        # attempt error survived: 0 of 11,501 attempts in 6,135 `task_outcome.json` files, and
+        # 0 of 5,000 sample files, carry one, though 121 of those attempts failed.
+        if result is not None:
+            attempt.error_message = result.error
 
-        if result and result.token_usage:
+        if executed and (result is None or cancelled):
+            # It ran, and its usage never came back: it raised, or was cancelled mid-run. What
+            # the attempt had recorded before this pass stands as a lower bound, and the
+            # attempt says its usage is unknown -- it is not $0, which is what it was booked as
+            # until 2026-10-22 (design §9: uncertain usage is unknown, not zero).
+            attempt.usage_known = False
+        elif result and result.token_usage:
             attempt.cost = float(result.token_usage.total_cost or 0.0)
             attempt.cached_cost = float(result.token_usage.cached_total_cost or 0.0)
+            # SELF-ONLY, unlike the two costs above, and deliberately so.
+            #
+            # `runner._merge_token_usage` folds a parent's children into this record, but
+            # `subtasks.nested_usage` fills only the cost fields, so the token counts that
+            # arrive here are the scaffold's own. That is the figure the conversation loop
+            # enforces `token_limit` against, so it is also the figure
+            # `Sample.get_accumulated_tokens` must resume against -- the cost side reads an
+            # inclusive total against a self-only ceiling, which is a defect (see
+            # docs/todo/framework-defects-2026-09.md) and not one to copy for symmetry.
+            # Children's tokens are carried separately, on `UsageBreakdown.nested_tokens`.
+            attempt.tokens = int(result.token_usage.processed_tokens)
         else:
             attempt.cost = 0.0
             attempt.cached_cost = 0.0
+            attempt.tokens = 0
 
         if termination:
             attempt.turns = termination.current_turns
@@ -216,10 +266,11 @@ class SampleWorker:
         await storage.save_sample(sample)
 
         self.logger.info(
-            "Sample %s: completed with %s (cost=$%.4f, turns=%s)",
+            "Sample %s: completed with %s (cost=$%.4f, tokens=%s, turns=%s)",
             sample.sample_id,
             attempt.status.value,
             attempt.cost,
+            f"{attempt.tokens:,}",
             attempt.turns,
         )
 
@@ -365,6 +416,7 @@ class SampleWorker:
         return {
             ScaffoldTerminationReason.MAX_TURNS_REACHED: ExecutionStatus.PAUSED_MAX_TURNS,
             ScaffoldTerminationReason.COST_EXHAUSTED: ExecutionStatus.PAUSED_COST_LIMIT,
+            ScaffoldTerminationReason.TOKENS_EXHAUSTED: ExecutionStatus.PAUSED_TOKEN_LIMIT,
             ScaffoldTerminationReason.CONVERSATION_STOPPED: ExecutionStatus.FAILED_MODEL,
             ScaffoldTerminationReason.EARLY_STOPPED: ExecutionStatus.FAILED_EARLY_STOP,
         }.get(reason, ExecutionStatus.FAILED_ERROR)
@@ -376,6 +428,7 @@ class SampleWorker:
                 self.config.execution.task_max_retries,
                 self.config.execution.max_turns,
                 self.config.execution.sample_max_cost,
+                self.config.execution.sample_max_tokens,
             )
             progress.total_samples = len(progress.samples)
 
@@ -403,6 +456,8 @@ class SampleWorker:
         # Create independent runtime for this task
         from ape.runtime.factory import create_runtime
         runtime = create_runtime(config=self.config.runtime_config, logger=self.logger)
+
+        _limits = task_execution_limits(task_data, self.config.execution)
         
         exec_task = asyncio.create_task(
             runtime.run_task(
@@ -411,7 +466,8 @@ class SampleWorker:
                 scaffold_type=self.scaffold_type,
                 orchestrator_id=self.orchestrator_dir.name,
                 attempt_path=attempt_path,
-                cost_limit=self.config.execution.sample_max_cost
+                cost_limit=_limits.billed_cost_limit,
+                token_limit=_limits.token_limit,
             )
         )
 
@@ -538,6 +594,47 @@ class SampleWorker:
                 mode.value,
             )
 
+    async def _write_task_outcome(
+        self,
+        job: Dict[str, Any],
+        storage: TaskStorage,
+        task_data: Dict[str, Any],
+        task_type: str,
+        samples: Dict[int, Any],
+        *,
+        has_result: bool,
+    ) -> None:
+        """Write `task_outcome.json` — the execution record for one scheduled task.
+
+        Separate from `task_result.json`, which stays reserved for a legal successful
+        submission. Every scheduled task gets an outcome: completed, paused, failed or
+        cancelled, with the billed and nominal cost of every attempt. Never raises — an
+        accounting record must not be able to fail a run that otherwise succeeded.
+        """
+
+        from ape.orchestration.models import TaskOutcome
+
+        try:
+            outcome = TaskOutcome.from_samples(
+                task_id=task_data.get("task_id") or job["task_global_index"],
+                task_type=task_type,
+                global_index=job["task_global_index"],
+                samples=samples,
+                max_retries=self.config.execution.task_max_retries,
+                max_turns=self.config.execution.max_turns,
+                sample_max_cost=self.config.execution.sample_max_cost,
+                sample_max_tokens=self.config.execution.sample_max_tokens,
+                has_result=has_result,
+            )
+            path = storage.task_dir / "task_outcome.json"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(
+                json.dumps(outcome.model_dump(mode="json"), indent=2), encoding="utf-8")
+        except Exception:  # noqa: BLE001
+            self.logger.warning(
+                "could not write task_outcome.json for %s", job.get("task_global_index"),
+                exc_info=True)
+
     async def _try_aggregate(
         self,
         job: Dict[str, Any],
@@ -559,21 +656,43 @@ class SampleWorker:
             return
 
         # Check completion status outside of lock
+        still_running = False
+        resumable = False
         for sample in samples.values():
             if sample.status in {ExecutionStatus.PENDING, ExecutionStatus.RUNNING}:
-                return
+                still_running = True
+                break
             if sample.can_execute(
                 self.config.execution.task_max_retries,
                 self.config.execution.max_turns,
                 self.config.execution.sample_max_cost,
+                self.config.execution.sample_max_tokens,
             ):
-                return
+                resumable = True
+
+        if still_running:
+            return
+
+        # A resumable task is not finished, but it has already spent money. The old code
+        # returned here with nothing written, so that spend left no record and the task reached
+        # the caller as a bare failure at $0.00 — which then satisfied a mandatory coverage
+        # check. Record the outcome, then stop; `task_result.json` stays unwritten because no
+        # legal submission happened.
+        if resumable:
+            await self._write_task_outcome(
+                job, storage, task_data, task_type, samples, has_result=False)
+            return
 
         # Now acquire lock for the aggregation
+        claim = storage.task_dir / AGGREGATION_CLAIM
         with self.aggregation_lock:
             # Double-check after acquiring lock
             if (storage.task_dir / "task_result.json").exists():
                 return
+            try:
+                os.close(os.open(claim, os.O_CREAT | os.O_EXCL | os.O_WRONLY))
+            except FileExistsError:
+                return  # another worker is publishing this task
 
             # Aggregate results
             task_class = get_task_class(task_type)
@@ -583,31 +702,39 @@ class SampleWorker:
                 if s.current_attempt and s.current_attempt.result and s.status == ExecutionStatus.SUCCESS
             ]
 
-            if successful:
-                task_result = task_class.aggregate_results(successful)
-            else:
-                # All samples failed
-                total_time = sum(
-                    (a.completed_at - a.started_at).total_seconds()
-                    for s in samples.values()
-                    for a in s.attempts
-                    if a.started_at and a.completed_at
-                )
-                result_task_id = task_data["task_id"] if "task_id" in task_data else job["task_global_index"]
-                task_result = BaseTaskResult(
-                    task_id=result_task_id,
-                    task_type=task_type,
-                    global_index=job["task_global_index"],
-                    success=False,
-                    score=0.0,
-                    error=f"All samples failed: {[s.status.value for s in samples.values()]}",
-                    execution_time=total_time,
-                )
+            task_result = task_class.aggregate_results(successful) if successful else None
+
+        # Every sample ended and none produced a legal submission. Until 2026-10-22 this wrote a
+        # bare `BaseTaskResult(success=False, error="All samples failed: [...]")` as
+        # `task_result.json` and then an outcome with `has_result=True`, so the task read
+        # `execution_status: completed` having completed nothing, against the rule that a
+        # result is never synthesised for a failure (`docs/todo/framework-defects-2026-09.md`
+        # §4). The failure is the outcome's to record: `task_outcome.json` is FAILED, with each
+        # attempt's status, error and spend. Nothing is appended to `aggregated_results.jsonl`,
+        # which holds submissions; `OrchestratorResults` counts failures from the outcomes.
+        if task_result is None:
+            await self._write_task_outcome(
+                job, storage, task_data, task_type, samples, has_result=False)
+            claim.unlink(missing_ok=True)
+            global_index = job["task_global_index"]
+
+            def record_failure(progress: OrchestratorProgress) -> None:
+                if global_index not in progress.completed_task_indices:
+                    progress.completed_tasks += 1
+                    progress.completed_task_indices.append(global_index)
+
+            await self.progress_manager.update(record_failure)
+            self.logger.info("Task %s: every sample failed (%s); no result written",
+                             global_index, [s.status.value for s in samples.values()])
+            return
 
         # Save results outside of lock
         await storage.save_task_result(task_result)
         aggregated_path = self.config.execution.get_aggregated_results_path(self.orchestrator_dir)
         await append_to_jsonl(aggregated_path, task_result.model_dump(mode="json"))
+        await self._write_task_outcome(
+            job, storage, task_data, task_type, samples, has_result=True)
+        claim.unlink(missing_ok=True)
 
         # Update progress outside of lock
         def updater(progress: OrchestratorProgress) -> None:
@@ -615,7 +742,7 @@ class SampleWorker:
                 progress.completed_tasks += 1
                 if task_result.success:
                     progress.successful_tasks += 1
-                    if task_result.score == 1.0:
+                    if result_counts_as_pass(task_result):
                         progress.passed_tasks += 1
                 progress.completed_task_indices.append(task_result.global_index)
                 if task_result.custom_metrics:
@@ -636,11 +763,34 @@ class SampleWorker:
         progress = await self.progress_manager.read()
         if progress:
             await print_progress(progress, self.execution_mode_name, self.orchestrator_start_time, self.logger)
+            if self.progress_callback:
+                result = self.progress_callback(progress)
+                if inspect.isawaitable(result):
+                    await result
 
 
 # ============================================================================
 # Worker process entry point
 # ============================================================================
+
+
+def worker_config(scaffold_type: str, config_dict: dict) -> BaseScaffoldConfig:
+    """The config a worker process runs under, rebuilt from the orchestrator's dump.
+
+    Its task modules are imported here, before any job: the worker looks task types up
+    (`get_task_class`) to aggregate, not only through `create_task_from_data`, and a `spawn`ed
+    worker starts with nothing registered but `ape`'s own families.
+    """
+    from ape.scaffolds import get_scaffold_class
+
+    scaffold_class = get_scaffold_class(scaffold_type)
+    if not scaffold_class:
+        raise ValueError(f"Unknown scaffold: {scaffold_type}")
+
+    config_model = getattr(scaffold_class, "config_class", None) or BaseScaffoldConfig
+    config = config_model.model_validate(config_dict)
+    import_task_modules(config.execution.task_modules)
+    return config
 
 
 def sample_worker_main(
@@ -660,15 +810,7 @@ def sample_worker_main(
     Note: Each task creates its own independent runtime (sandbox/container).
     Worker does NOT create a shared runtime.
     """
-    from ape.scaffolds import get_scaffold_class
-
-    # Load configuration
-    scaffold_class = get_scaffold_class(scaffold_type)
-    if not scaffold_class:
-        raise ValueError(f"Unknown scaffold: {scaffold_type}")
-
-    config_model = getattr(scaffold_class, "config_class", None) or BaseScaffoldConfig
-    config = config_model.model_validate(config_dict)
+    config = worker_config(scaffold_type, config_dict)
 
     # Initialize logger
     if logs_dir:
