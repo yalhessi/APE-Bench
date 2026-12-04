@@ -8,10 +8,14 @@ one trace row.
 
 from __future__ import annotations
 
+import asyncio
 import inspect
+import json
 import os
 import re
+import threading
 import time
+from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -54,6 +58,182 @@ def _lean_files(root: str) -> tuple[str, ...]:
     return tuple(found)
 
 
+#: A keyword and the token after it (zero-width, so a keyword inside that token is seen too).
+_KEYWORD_TOKEN_RE = re.compile(rf"\b(?={_DECL_KEYWORDS}\s+([^\s:(]*))")
+#: Where a token prefix may end for `_leaf_pattern`: before a non-identifier character, or at its end.
+_PREFIX_END_RE = re.compile(r"(?=[^\w'!?])|$")
+#: Workspaces whose declaration index stays in memory (a Mathlib index is tens of MB).
+INDEXED_WORKSPACES = 16
+
+
+def _query_name(query: str) -> tuple[str, str]:
+    """`(name, leaf)` of a declaration query; `ValueError` for anything but one identifier."""
+
+    name = query.strip().strip("`").removeprefix("_root_.")
+    if not name or re.search(r"\s", name):
+        raise ValueError("give one declaration name, not prose")
+    return name, name.rsplit(".", 1)[-1]
+
+
+def _leaf_pattern(leaf: str) -> re.Pattern:
+    """A file worth parsing for `leaf`: a declaration keyword, then a token ending in `leaf`."""
+
+    return re.compile(rf"(?m)^.*\b{_DECL_KEYWORDS}\s+[^\s:(]*{re.escape(leaf)}{_IDENT_TAIL}")
+
+
+def _keyword_names(text: str) -> set[str]:
+    """Every name component `c` such that `_leaf_pattern(leaf)` matches `text` iff some `c`
+    ends with `leaf` (for a `leaf` with no dot, colon or parenthesis).
+
+    The pattern matches where a keyword's token has a prefix ending in `leaf` just before a
+    non-identifier character; a dot-free `leaf` ends such a prefix exactly when it ends the
+    prefix's last dotted component, so these are those components.
+    """
+
+    found = set()
+    for match in _KEYWORD_TOKEN_RE.finditer(text):
+        token = match.group(1)
+        for end in (m.start() for m in _PREFIX_END_RE.finditer(token)):
+            if component := token[token.rfind(".", 0, end) + 1:end]:
+                found.add(component)
+    return found
+
+
+#: One bucket of a file's declarations: a JSON list of `[full_name, kind, line, snippet]`.
+#: Kept as a string, which the garbage collector never tracks: an index holds hundreds of
+#: thousands of declarations, and tracked objects in those numbers lengthen every full
+#: collection, which pauses every thread, the event loop's included.
+_Bucket = str
+
+
+def _declarations(text: str) -> dict[str, _Bucket]:
+    """A file's named declarations, in file order, by the last component of their full name.
+
+    A full name equal to `name` or ending in `.name` shares `name`'s last component, so one
+    bucket holds every declaration a query can match.
+    """
+
+    by_leaf: dict[str, list] = {}
+    for decl in extract_proof_blocks(text):
+        if full := decl.fullname or "":
+            header = text[decl.header_span[0]:decl.header_span[1]].strip()
+            by_leaf.setdefault(full.rsplit(".", 1)[-1], []).append(
+                [full, decl.kind, text.count("\n", 0, decl.header_span[0]) + 1, header[:400]])
+    return {leaf: json.dumps(decls, ensure_ascii=False) for leaf, decls in by_leaf.items()}
+
+
+def _read(path: Path) -> str | None:
+    try:
+        return path.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return None
+
+
+def _scanned(path: Path, leaf: str) -> dict[str, _Bucket]:
+    """One file checked without an index: read, filtered by `_leaf_pattern`, parsed."""
+
+    text = _read(path)
+    if text is None or leaf not in text or not _leaf_pattern(leaf).search(text):
+        return {}
+    return _declarations(text)
+
+
+def _matching_hits(rel: str, decls: dict[str, _Bucket], name: str, leaf: str, in_pr: bool) -> list[SearchHit]:
+    if leaf not in decls:
+        return []
+    return [SearchHit(source="declaration", ref_id=f"{rel}:{line}", title=full, snippet=snippet,
+                      metadata={"path": rel, "line": line, "full_name": full, "kind": kind, "in_pr": in_pr})
+            for full, kind, line, snippet in json.loads(decls[leaf]) if full == name or full.endswith("." + name)]
+
+
+class DeclarationIndex:
+    """Where declarations are defined in one read-only workspace.
+
+    Built in one pass that reads each `.lean` file once and records the names that follow a
+    declaration keyword, which is exactly what selects the files a query parses. A file is
+    parsed the first time a query reaches it and the parse is kept, so a repeated query reads
+    nothing and parses nothing. Its containers are ones the garbage collector does not track
+    (bytes and strings), so holding it adds nothing to the pause of every full collection.
+    """
+
+    def __init__(self, root: Path):
+        self.root = Path(root)
+        self.files = _lean_files(str(self.root))
+        self.position = {rel: n for n, rel in enumerate(self.files)}
+        postings: dict[str, bytearray] = {}
+        for n, rel in enumerate(self.files):
+            if (text := _read(self.root / rel)) is not None:
+                for component in _keyword_names(text):
+                    postings.setdefault(component, bytearray()).extend(n.to_bytes(4, "little"))
+        #: Each name's files, as little-endian uint32 positions in `files`.
+        self._files_by_name = {name: bytes(found) for name, found in postings.items()}
+        del postings
+        tails: dict[str, list[str]] = {}
+        for component in self._files_by_name:
+            for tail in {component[-1:], component[-2:], component[-3:]}:
+                tails.setdefault(tail, []).append(component)
+        #: The names ending in each 1-3 character tail, NUL-separated.
+        self._names_by_tail = {tail: "\0".join(names) for tail, names in tails.items()}
+        self._parsed: dict[str, dict[str, _Bucket]] = {}
+
+    def candidates(self, leaf: str) -> set[int]:
+        """Positions in `files` of the files `_leaf_pattern(leaf)` matches."""
+
+        names = self._names_by_tail.get(leaf[-3:], "").split("\0")
+        return {n for found in names if found.endswith(leaf)
+                for n in memoryview(self._files_by_name.get(found, b"")).cast("I")}
+
+    def declarations(self, rel: str) -> dict[str, _Bucket]:
+        if rel not in self._parsed:
+            text = _read(self.root / rel)
+            self._parsed[rel] = _declarations(text) if text is not None else {}
+        return self._parsed[rel]
+
+    def search(self, name: str, leaf: str, changed: Sequence[str], limit: int) -> list[SearchHit]:
+        """The changed files first, in their order, then every other candidate in walk order."""
+
+        candidates, changed = self.candidates(leaf), list(dict.fromkeys(changed))
+        first = [rel for rel in changed if self.position.get(rel, -1) in candidates or rel not in self.position]
+        rest = sorted(candidates - {self.position[rel] for rel in changed if rel in self.position})
+        hits: list[SearchHit] = []
+        for rel in first + [self.files[n] for n in rest]:
+            decls = self.declarations(rel) if rel in self.position else _scanned(self.root / rel, leaf)
+            hits += _matching_hits(rel, decls, name, leaf, rel in changed)
+            if len(hits) >= limit:
+                return hits[:limit]
+        return hits
+
+
+_INDEXES: OrderedDict[str, DeclarationIndex] = OrderedDict()
+_INDEX_BUILDS: dict[str, threading.Lock] = {}
+_INDEXES_LOCK = threading.Lock()
+
+
+def declaration_index(workspace_root: Path) -> DeclarationIndex:
+    """The workspace's index, built once however many sessions ask for it at the same time.
+
+    Process-wide, keyed by the real path, kept for the `INDEXED_WORKSPACES` most recently
+    used. A reviewed workspace is never written after it is built, so an index never goes stale.
+    """
+
+    key = os.path.realpath(workspace_root)
+    with _INDEXES_LOCK:
+        if key in _INDEXES:
+            _INDEXES.move_to_end(key)
+            return _INDEXES[key]
+        build = _INDEX_BUILDS.setdefault(key, threading.Lock())
+    with build:
+        with _INDEXES_LOCK:
+            if key in _INDEXES:
+                return _INDEXES[key]
+        index = DeclarationIndex(Path(workspace_root))
+        with _INDEXES_LOCK:
+            _INDEXES[key] = index
+            while len(_INDEXES) > INDEXED_WORKSPACES:
+                _INDEX_BUILDS.pop(_INDEXES.popitem(last=False)[0], None)
+        return index
+
+
 def search_declarations(
     workspace_root: Path,
     query: str,
@@ -66,35 +246,33 @@ def search_declarations(
     `query` is one identifier, matched as given (Unicode and subscripts included) against
     each declaration's namespaced full name or a dotted suffix of it. The PR's changed files
     are searched first and marked `in_pr`. A hit always reports the declaration's full name.
+    Answers from the workspace's `declaration_index`, blocking while it is first built: from
+    an event loop, call it in a thread.
     """
 
-    name = query.strip().strip("`").removeprefix("_root_.")
-    if not name or re.search(r"\s", name):
-        raise ValueError("give one declaration name, not prose")
-    leaf = name.rsplit(".", 1)[-1]
-    pattern = re.compile(rf"(?m)^.*\b{_DECL_KEYWORDS}\s+[^\s:(]*{re.escape(leaf)}{_IDENT_TAIL}")
+    name, leaf = _query_name(query)
+    if not leaf or ":" in leaf or "(" in leaf:  # names the keyword index cannot answer exactly
+        return scan_declarations(workspace_root, query, changed_files=changed_files, limit=limit)
     changed = [normalize_rel_path(p) for p in changed_files if p.endswith(".lean")]
-    ordered = dict.fromkeys(changed + list(_lean_files(str(workspace_root))))
+    return declaration_index(workspace_root).search(name, leaf, changed, limit)
+
+
+def scan_declarations(
+    workspace_root: Path,
+    query: str,
+    *,
+    changed_files: Sequence[str] = (),
+    limit: int = MAX_HITS,
+) -> list[SearchHit]:
+    """`search_declarations` with no index: every file read and checked, in the same order."""
+
+    name, leaf = _query_name(query)
+    changed = [normalize_rel_path(p) for p in changed_files if p.endswith(".lean")]
     hits: list[SearchHit] = []
-    for rel in ordered:
-        try:
-            text = (workspace_root / rel).read_text(encoding="utf-8", errors="ignore")
-        except OSError:
-            continue
-        if leaf not in text or not pattern.search(text):
-            continue
-        for decl in extract_proof_blocks(text):
-            full = decl.fullname or ""
-            if full != name and not full.endswith("." + name):
-                continue
-            line = text.count("\n", 0, decl.header_span[0]) + 1
-            header = text[decl.header_span[0]:decl.header_span[1]].strip()
-            hits.append(SearchHit(
-                source="declaration", ref_id=f"{rel}:{line}", title=full, snippet=header[:400],
-                metadata={"path": rel, "line": line, "full_name": full, "kind": decl.kind,
-                          "in_pr": rel in changed}))
-            if len(hits) >= limit:
-                return hits
+    for rel in dict.fromkeys(changed + list(_lean_files(str(workspace_root)))):
+        hits += _matching_hits(rel, _scanned(workspace_root / rel, leaf), name, leaf, rel in changed)
+        if len(hits) >= limit:
+            return hits[:limit]
     return hits
 
 
@@ -173,16 +351,20 @@ class ToolSession:
         async def call() -> dict[str, Any]:
             result = await self.verifier.verify_edit(**args)
             if not as_is:
-                self._record_edit(args, result)
+                await self._record_edit(args, result)
             return result.model_dump(exclude_none=True)
 
         return await self._traced("lean_verify_edit", args, call)
 
-    def _record_edit(self, args: dict[str, Any], result) -> None:
-        """Append the attempt to `verified_edits`. A compile check without an edit is not one."""
+    async def _record_edit(self, args: dict[str, Any], result) -> None:
+        """Append the attempt to `verified_edits`. A compile check without an edit is not one.
+
+        The edit is re-read in a thread (the verifier's own preparation is cached, so this
+        normally reads nothing); the append happens on the loop, so ids never collide.
+        """
 
         try:
-            edit = prepare_edit(self.verifier.workspace_root, **args)
+            edit = await asyncio.to_thread(prepare_edit, self.verifier.workspace_root, **args)
             path, patch, delta = edit.rel_path, edit.patch, edit.line_delta
             line_start, line_end = edit.line_start, edit.line_end
         except (EditRequestError, OSError):
@@ -211,8 +393,8 @@ class ToolSession:
 
     async def declaration_search(self, query: str, limit: int = MAX_HITS) -> dict[str, Any]:
         async def call() -> dict[str, Any]:
-            hits = search_declarations(self.verifier.workspace_root, query,
-                                       changed_files=self.changed_files, limit=min(limit, MAX_HITS))
+            hits = await asyncio.to_thread(search_declarations, self.verifier.workspace_root, query,
+                                           changed_files=self.changed_files, limit=min(limit, MAX_HITS))
             return self._search_result(hits)
 
         return await self._traced("declaration_search", {"query": query, "limit": limit}, call)
@@ -232,8 +414,11 @@ class ToolSession:
                 return {"success": False, "error": "no retrieval cutoff"}
             if search is None:
                 return {"success": False, "error": f"{tool} has no corpus configured"}
-            hits = search(query, cutoff_at=self.cutoff_at, exclude_pr=self.exclude_pr,
-                          limit=min(limit, MAX_HITS))
+            kwargs = {"cutoff_at": self.cutoff_at, "exclude_pr": self.exclude_pr, "limit": min(limit, MAX_HITS)}
+            asynchronous = inspect.iscoroutinefunction(search) or inspect.iscoroutinefunction(
+                getattr(search, "__call__", None))
+            # A synchronous corpus reads and scores in a thread, never on the event loop.
+            hits = search(query, **kwargs) if asynchronous else await asyncio.to_thread(search, query, **kwargs)
             hits = await hits if inspect.isawaitable(hits) else hits
             kept = [hit for hit in hits if not self._leaks(hit)]
             return self._search_result(kept[:MAX_HITS], dropped=len(hits) - len(kept))

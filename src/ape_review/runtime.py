@@ -16,6 +16,7 @@ runs one archived generation: the operation behind `ape-review pr` and `ape-revi
 
 from __future__ import annotations
 
+import asyncio
 import importlib
 import importlib.util
 import json
@@ -24,6 +25,7 @@ import re
 import time
 import types
 import typing
+import weakref
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from datetime import datetime
 from pathlib import Path
@@ -268,24 +270,27 @@ class ReviewWorkspaceTask(BaseLeanTask):
         mcp.add_tool(submit)
 
     def tool_session(self):
-        """The review tools' shared state: a cold verifier on the reviewed workspace, this task's
-        `verified_edits`, and the gate (cutoff, this PR excluded) over any granted corpus."""
+        """The review tools' shared state: a Lean verifier on the reviewed workspace (the backend
+        `metadata["verifier_backend"]` names, cold by default), this task's `verified_edits`, and
+        the gate (cutoff, this PR excluded) over any granted corpus."""
 
         from ape_review.knowledge import HistoryStore, parse_timestamp
         from ape_review.tools import ToolSession
-        from ape_review.verifier import ColdLeanVerifier
+        from ape_review.verifier_server import make_verifier
 
         data = self.data
 
         def search(path: str):
-            store = HistoryStore.from_jsonl(Path(path))
-            return lambda query, *, cutoff_at, exclude_pr, limit: store.search(
+            if not Path(path).is_file():  # refused at registration, as an unreadable corpus always was
+                raise FileNotFoundError(f"corpus {path} does not exist")
+            # Parsed at the first query, in the session's search thread, never on the event loop.
+            return lambda query, *, cutoff_at, exclude_pr, limit: HistoryStore.from_jsonl(Path(path)).search(
                 query, as_of=cutoff_at, exclude_pr=exclude_pr, limit=limit)
 
         return ToolSession(
-            verifier=ColdLeanVerifier(Path(data.workspace_root),
-                                      Path(data.base_workspace_root) if data.base_workspace_root else None,
-                                      frozenset(data.rebuilt_modules)),
+            verifier=make_verifier(data.metadata.get("verifier_backend", "cold"), Path(data.workspace_root),
+                                   Path(data.base_workspace_root) if data.base_workspace_root else None,
+                                   data.rebuilt_modules),
             cutoff_at=parse_timestamp(data.cutoff_at) if data.cutoff_at else None,
             exclude_pr=data.exclude_pr, changed_files=data.changed_files,
             history_search_fn=search(data.corpora["history_search"]) if "history_search" in data.corpora else None,
@@ -340,6 +345,36 @@ def _write_atomic(path: Path, text: str) -> None:
     os.replace(tmp, path)
 
 
+#: One lock per cache entry and event loop, shared by every runtime in the process, so concurrent
+#: generations asking for the same entry build it once.
+_CACHE_LOCKS: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
+
+
+def _cache_lock(path: Path) -> asyncio.Lock:
+    return _CACHE_LOCKS.setdefault(asyncio.get_running_loop(), {}).setdefault(str(path), asyncio.Lock())
+
+
+class SharedStep(BaseModel):
+    """A step's answer as `LocalRuntime.shared_agent` keeps it: the output and how it was made."""
+
+    output: dict[str, Any]
+    trace: StepTrace
+    generation_id: str
+
+
+def step_scope(inputs: RunInputs, *, mode: str) -> dict[str, Any]:
+    """What, besides its prompt, makes one generation's agent step the same as another's: the
+    case as shown, every role's model and scaffold (execution policy dropped), the sample, the
+    mode. Two arms of one study on one case and sample share it; anything else does not."""
+
+    return {"mode": mode, "case_id": inputs.case_id, "patch_sha256": inputs.patch_sha256,
+            "pr_text_sha256": inputs.pr_text_sha256, "cutoff_at": inputs.cutoff_at,
+            "models": inputs.models,
+            "scaffolds": {role: {k: v for k, v in scaffold.items() if k != "runtime"}
+                          for role, scaffold in inputs.scaffolds.items()},
+            "sample_index": inputs.sample_index}
+
+
 def _import_class(qualified: str) -> type[BaseModel]:
     module, _, name = qualified.partition(":")
     value: Any = importlib.import_module(module)
@@ -363,7 +398,9 @@ class LocalRuntime:
                  corpora: Mapping[str, Path] | None = None,
                  mock_responder: MockResponder | None = None,
                  role_configs: Mapping[str, Any] | None = None,
-                 run_dir: Path | None = None, lean: LeanVerifier | None = None, logger=None):
+                 run_dir: Path | None = None, lean: LeanVerifier | None = None,
+                 verifier_backend: str = "cold", logger=None,
+                 step_scope: Mapping[str, Any] | None = None):
         if (mock_responder is None) == (role_configs is None):
             raise ValueError("give exactly one of mock_responder (mock mode) or role_configs (ape mode)")
         if role_configs is not None and "default" not in role_configs:
@@ -383,7 +420,10 @@ class LocalRuntime:
         self._role_configs = dict(role_configs or {})
         self._run_dir = run_dir
         self._lean = lean
+        #: Execution policy only: a workspace step's tools check Lean on this backend.
+        self.verifier_backend = verifier_backend
         self._logger = logger
+        self._step_scope = dict(step_scope) if step_scope is not None else None
 
     @property
     def mode(self) -> str:
@@ -401,18 +441,71 @@ class LocalRuntime:
         return self._parent
 
     async def cache(self, name: str, key: Any, build: Callable[[], Awaitable[T]]) -> T:
-        """`build()` once per `(name, key)`; its typed JSON lives at `<cache_dir>/<name>/<sha256>.json`."""
+        """`build()` once per `(name, key)`; its typed JSON lives at `<cache_dir>/<name>/<sha256>.json`.
+
+        Concurrent callers in this process wait for the one build; a failed build caches nothing.
+        """
 
         jsonable_key = to_jsonable_python(key)
         path = self.cache_dir / _segment(name) / f"{sha256_json(jsonable_key)}.json"
-        if path.is_file():
-            record = json.loads(path.read_text(encoding="utf-8"))
-            return _import_class(record["type"]).model_validate(record["value"])
-        value = await build()
-        record = {"type": f"{type(value).__module__}:{type(value).__qualname__}",
-                  "key": jsonable_key, "value": value.model_dump(mode="json")}
-        _write_atomic(path, json.dumps(record, indent=2, ensure_ascii=False))
-        return value
+        async with _cache_lock(path):
+            if path.is_file():
+                record = json.loads(path.read_text(encoding="utf-8"))
+                return _import_class(record["type"]).model_validate(record["value"])
+            value = await build()
+            record = {"type": f"{type(value).__module__}:{type(value).__qualname__}",
+                      "key": jsonable_key, "value": value.model_dump(mode="json")}
+            _write_atomic(path, json.dumps(record, indent=2, ensure_ascii=False))
+            return value
+
+    def step_cache_key(self, step: str, *, prompt: str, output_type: type[BaseModel], system_prompt: str = "",
+                       role: str = "default", **fields: Any) -> dict[str, Any] | None:
+        """The key under which this generation's `step` equals another's, or None when this runtime
+        was given no `step_scope` (then nothing is shared). It holds the scope (case, sample, mode)
+        with `role`'s model and scaffold, the step, its exact prompt and output schema, and `fields`."""
+
+        if self._step_scope is None:
+            return None
+        scope = {k: v for k, v in self._step_scope.items() if k not in ("models", "scaffolds")}
+        for kind in ("models", "scaffolds"):
+            if kind in self._step_scope:
+                by_role = self._step_scope[kind]
+                scope[kind[:-1]] = by_role.get(role, by_role.get("default"))
+        return {**scope, "step": step, "role": role, **fields,
+                "prompt_sha256": sha256_bytes(f"{system_prompt}\n\n{prompt}".encode("utf-8")),
+                "output_schema_sha256": sha256_json(output_type.model_json_schema())}
+
+    async def shared_agent(self, name: str, key: Any, step: str, *, prompt: str, output_type: type[T],
+                           system_prompt: str = "", role: str = "default") -> T:
+        """A workspace-free `agent` step run once per `step_cache_key` and kept in `cache(name, ...)`.
+
+        The generation that runs it records it as usual; one that reuses it records the prompt it
+        rendered and a trace naming the generation that paid for it (`reused_from`), at no cost.
+        """
+
+        def run() -> Awaitable[T]:
+            return self.agent(step, prompt=prompt, output_type=output_type, system_prompt=system_prompt, role=role)
+
+        full_key = self.step_cache_key(step, prompt=prompt, output_type=output_type, system_prompt=system_prompt,
+                                       role=role, key=key)
+        if full_key is None:
+            return await run()
+        ran: list[T] = []
+
+        async def build() -> SharedStep:
+            ran.append(await run())
+            return SharedStep(output=ran[0].model_dump(mode="json"), trace=self.trace[-1],
+                              generation_id=self.generation_id)
+
+        shared = await self.cache(name, full_key, build)
+        if ran:
+            return ran[0]
+        step = self._unique(step)
+        self.rendered_prompts[step] = prompt
+        self.trace.append(shared.trace.model_copy(update={
+            "step": step, "input_tokens": 0, "output_tokens": 0, "cached_tokens": 0, "cost_usd": 0.0,
+            "wall_seconds": 0.0, "reused_from": shared.trace.reused_from or shared.generation_id}))
+        return output_type.model_validate(shared.output)
 
     async def agent(self, step: str, *, prompt: str, output_type: type[T], system_prompt: str = "",
                     tools: Sequence[str] = (), use_workspace: bool = False,
@@ -465,7 +558,9 @@ class LocalRuntime:
                     "corpora": self.corpora,
                     "base_workspace_root": str(lean.base_workspace_root)
                     if lean is not None and lean.base_workspace_root else None,
-                    "rebuilt_modules": sorted(lean.rebuilt_modules) if lean is not None else []}
+                    "rebuilt_modules": sorted(lean.rebuilt_modules) if lean is not None else [],
+                    # `metadata` stays out of the task's identity: the backend is execution policy.
+                    "metadata": {"verifier_backend": self.verifier_backend}}
         else:
             brief = (f"{system_prompt}\n\n{prompt}" if system_prompt else prompt) + (
                 f"\n\nYour working folder is `{DIR_TOKEN}`. Write your answer there as `{RESULT_FILE}`, "
@@ -612,6 +707,12 @@ def role_configs(inputs: RunInputs) -> dict[str, Any]:
             for role in {*inputs.models, *inputs.scaffolds}}
 
 
+def verifier_backend(inputs: RunInputs) -> str:
+    """The Lean backend the default role's scaffold names (`runtime.verifier_backend`)."""
+
+    return ScaffoldConfig.model_validate(inputs.scaffolds["default"]).runtime.verifier_backend
+
+
 # --- one archived generation ---------------------------------------------------------------------
 
 
@@ -638,18 +739,21 @@ async def review_archived(pr: PRInput, inputs: RunInputs, *, archive_root: Path,
     common = dict(cache_dir=archive_root / ".cache", generation_id=inputs.generation_id,
                   cutoff_at=parse_timestamp(inputs.cutoff_at) if inputs.cutoff_at else None,
                   parent_review=parent, exclude_pr=pr.pr_number,
-                  changed_files=[change.path for change in pr.changed_files], corpora=corpora)
+                  changed_files=[change.path for change in pr.changed_files], corpora=corpora,
+                  step_scope=step_scope(inputs, mode="mock" if mock else "ape"))
 
     async def produce() -> Review:
         if mock:
             return await reviewer.review(pr, LocalRuntime(mock_responder=mock_answer, **common))
-        from ape_review.verifier import ColdLeanVerifier
+        from ape_review.verifier_server import make_verifier
         from ape_review.workspaces import resolve_reviewed_workspace
 
         resolved = resolve_reviewed_workspace(pr, workspaces_root=workspaces_root)
+        backend = verifier_backend(inputs)
         ctx = LocalRuntime(role_configs=role_configs(inputs), workspace_root=resolved.workspace_root,
-                           lean=ColdLeanVerifier.from_resolution(resolved),
-                           run_dir=archive_root / inputs.generation_id / "ape", **common)
+                           lean=make_verifier(backend, resolved.workspace_root, resolved.base_workspace_root,
+                                              resolved.rebuilt_modules),
+                           verifier_backend=backend, run_dir=archive_root / inputs.generation_id / "ape", **common)
         return await reviewer.review(pr, ctx)
 
     return await run_archived(archive_root, inputs, produce)

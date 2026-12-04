@@ -242,6 +242,14 @@ def format_review(review: Review, run_dir: Path) -> str:
 # --- Commands ----------------------------------------------------------------------------------
 
 
+def _close_lean_servers() -> None:
+    """Kill the persistent Lean servers a `verifier_backend: server` run started (none otherwise)."""
+
+    module = sys.modules.get("ape_review.verifier_server")
+    if module is not None:
+        module.close_default_pool()
+
+
 def cmd_pr(args: argparse.Namespace, hooks: RuntimeHooks) -> int:
     pr = _load_pr(args)
     inputs = _config().run_inputs(
@@ -256,8 +264,11 @@ def cmd_pr(args: argparse.Namespace, hooks: RuntimeHooks) -> int:
                           "model": args.model, "scaffold": args.scaffold,
                           "sealed": (run_dir / "archive.json").is_file()}, indent=2))
         return 0
-    review = asyncio.run(hooks.review(pr, inputs, archive_root=args.archive_root, mock=args.mock,
-                                      workspaces_root=args.workspaces_root))
+    try:
+        review = asyncio.run(hooks.review(pr, inputs, archive_root=args.archive_root, mock=args.mock,
+                                          workspaces_root=args.workspaces_root))
+    finally:
+        _close_lean_servers()
     print(review.model_dump_json(indent=2) if args.json else format_review(review, run_dir))
     return 0
 
@@ -360,9 +371,12 @@ def cmd_run(args: argparse.Namespace, hooks: RuntimeHooks) -> int:
         progress.line(f"{counts['done']}/{plan.outstanding_sessions} done | {counts['running']} running | "
                       f"{len(failed)} failed", f"{event} {cell.model}/{cell.arm} {_named([cell.case_id], cases)}")
 
-    results = asyncio.run(run_study(plan, execute, max_concurrency=_cap(args, study.execution.max_concurrency),
-                                    execute=args.execute, mock=args.mock, bucket_limits=bucket_limits,
-                                    buckets_for=buckets_for, on_event=on_event))
+    try:
+        results = asyncio.run(run_study(plan, execute, max_concurrency=_cap(args, study.execution.max_concurrency),
+                                        execute=args.execute, mock=args.mock, bucket_limits=bucket_limits,
+                                        buckets_for=buckets_for, on_event=on_event))
+    finally:
+        _close_lean_servers()
     failed = {gid: str(r) for gid, r in results.items() if isinstance(r, BaseException)}
     study_dir.write_status(study_dir.status(plan, args.archive_root, done=len(results) - len(failed),
                                             failed_cells=failed, readings_count=readings_count))

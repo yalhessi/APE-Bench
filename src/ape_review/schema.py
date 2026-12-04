@@ -125,6 +125,8 @@ class StepTrace(StrictModel):
     cached_tokens: int = 0
     cost_usd: float = 0.0
     wall_seconds: float = 0.0
+    #: The generation whose run of this step was reused (its answer, at no cost here); None if run here.
+    reused_from: str | None = None
 
 
 class Review(StrictModel):

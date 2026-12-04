@@ -1,6 +1,30 @@
 # Lean checks from a persistent, incremental server, not a cold process per edit
 
-**Status** — open; measured 2026-10-03 (corrected the same day for a client race): routing, one checker for both tools, concurrency and the copy-on-write reviewed build settled by experiment; `import Mathlib` found wrong in today's reviewed workspaces; nothing built in `src/`
+**Status** — **design item 1 built 2026-12-03** as `runtime.verifier_backend: server` (`src/ape_review/verifier_server.py`, branch `ape-review-lean-server`); default still `cold`. Items 2-4 (farm, `import Mathlib`, lake-free hot path) and snippet pre-warming not built. Measured 2026-10-03 (corrected the same day for a client race): routing, one checker for both tools, concurrency and the copy-on-write reviewed build settled by experiment; `import Mathlib` found wrong in today's reviewed workspaces
+**Built (2026-12-03)** — `ServerLeanVerifier` behind the `LeanVerifier` protocol, on a process-wide
+`LeanServerPool` (`lake serve` per workspace, shared by every cell of a study; at most 6 servers,
+2 documents each, idle ones closed after 10 min, LRU only over servers idle 60 s, otherwise the
+call goes cold; every process tree killed by `close_all()`, also at exit, on SIGTERM/SIGHUP, and
+by the server itself on stdin EOF if Python is killed). Its own JSON-RPC client, not leanclient:
+exact-version `waitForDiagnostics` + stamped diagnostics, unresolved document paths. Routing as
+item 1 (`classify_edit` is the probe's `classify_edits.py`); import edits and `compare_client` go
+cold; a crashed server or an unloadable import header goes cold, a check past the timeout is a
+`timeout` and kills its server. Two things the probe did not have to handle, found by the live
+parity run: the cut drops the file's closing `end`s, so Mathlib's `missingEnd` linter warns at
+the cut's end of file (dropped), and appended `#print axioms` lines are renumbered as in the
+whole file. Snippet documents get the library's non-linter options as `set_option` commands on
+the header line (Lake gives a scratch path none), which is what the cold path passes as `-D`.
+**Live parity, five toolchain eras** (v4.23, v4.24, v4.27, v4.29, v4.34; `python -m
+ape_review.verifier_parity`, `results/pr_review_v5/probes/lean-server-parity-2026-12-03/`):
+40/40 calls the same answer as cold; medians cold → server: proof edits (cut) 21.8 → 0.38 s,
+whole-file edits 22.0 → 0.57 s, snippets on an open header 21.6 → 0.03 s, first open of the
+file (= baseline, as-is) 44.8 → 26.6 s, a snippet under a new header ~23 → ~38 s (slower, as in
+the probe). Memory ~3.3 GiB PSS per server with two documents (more than the probe's 1.45 GB per
+one-document session). 0 Lean processes alive after `close_all()`.
+**Left** — make `server` the default after one dev rep through the real tools (findings unchanged
+in kind, compile share of wall below 10%); items 2-4; pre-warming the reviewed module's header.
+A defect both backends share surfaced on the way: [`sorry` edits in v4.27-v4.29 module files read
+as compiled](axiom-check-module-files.md).
 **Cost** — no spend to build or to replay; one Claude-subscription dev rep to confirm (bills nothing)
 **Motivating example** — Compile is **20–51% of session wall time** on the recent dev runs (Opus
 hygiene rep2: 76 of 147 min; one session 83%) and ~20% of arm time in the lead pipeline (rel050:

@@ -111,9 +111,13 @@ class ConventionReviewer:
         catalogue = self.catalogue(pr, ctx)
         entries = {entry.id: entry for entry in catalogue.entries}
 
-        selection = await ctx.agent("select", output_type=ConventionSelection, prompt=render_prompt(
-            config.select_prompt_file, {**values, "max_selected": SELECTION_POOL,
-                                        "catalogue": "\n".join(map(_rule, catalogue.entries))}))
+        # The delivery modes share their selection: one select step per model, scaffold, case and sample.
+        selection = await ctx.shared_agent(
+            "conventions_select", {"catalogue_digest": catalogue.source_digest,
+                                   "catalogue_cutoff_at": catalogue.cutoff_at, "max_selected": SELECTION_POOL},
+            "select", output_type=ConventionSelection, prompt=render_prompt(
+                config.select_prompt_file, {**values, "max_selected": SELECTION_POOL,
+                                            "catalogue": "\n".join(map(_rule, catalogue.entries))}))
         ranked = _ranked(selection, entries)
         intermediate = [{"step": "select", "catalogue_cutoff_at": catalogue.cutoff_at,
                          "catalogue_digest": catalogue.source_digest,

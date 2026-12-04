@@ -8,9 +8,11 @@ only if it was cut before `as_of` and cites nothing from the excluded PR.
 
 from __future__ import annotations
 
+import os
 import re
 from collections.abc import Iterable, Sequence
 from datetime import datetime, timezone
+from functools import lru_cache
 from pathlib import Path
 from typing import Literal
 
@@ -124,8 +126,11 @@ class HistoryStore:
 
     @classmethod
     def from_jsonl(cls, path: Path) -> HistoryStore:
-        lines = Path(path).read_text(encoding="utf-8").splitlines()
-        return cls(HistoryExcerpt.model_validate_json(line) for line in lines if line.strip())
+        """The store in a JSONL file, parsed once per version of the file and then shared:
+        every review session granted the same corpus reads one store, which no caller mutates."""
+
+        stat = Path(path).stat()
+        return _load_history(os.path.realpath(path), stat.st_mtime_ns, stat.st_size, stat.st_ino)
 
     def eligible_excerpts(self, *, as_of: datetime | None = None,
                           exclude_pr: int | None) -> list[HistoryExcerpt]:
@@ -157,6 +162,12 @@ class HistoryStore:
         """`load_catalogue`, also refusing refs to this store's excerpts that are not visible."""
 
         return load_catalogue(catalogue_path, as_of=as_of, exclude_pr=exclude_pr, excerpts=self.excerpts)
+
+
+@lru_cache(maxsize=8)
+def _load_history(path: str, mtime_ns: int, size: int, inode: int) -> HistoryStore:
+    lines = Path(path).read_text(encoding="utf-8").splitlines()
+    return HistoryStore(HistoryExcerpt.model_validate_json(line) for line in lines if line.strip())
 
 
 # --- inducing a catalogue -------------------------------------------------------------------------

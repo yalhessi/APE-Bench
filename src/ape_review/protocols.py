@@ -139,6 +139,21 @@ class CaseRuntime(Protocol):
 
     async def cache(self, name: str, key: Any, build: Callable[[], Awaitable[T]]) -> T: ...
 
+    async def shared_agent(
+        self,
+        name: str,
+        key: Any,
+        step: str,
+        *,
+        prompt: str,
+        output_type: type[T],
+        system_prompt: str = "",
+        role: str = "default",
+    ) -> T:
+        """`agent`, run once for every generation of the same model, scaffold, case and sample
+        that asks with the same `key` and prompt; the others reuse its answer."""
+        ...
+
     def load_parent_review(self) -> Review:
         """Load the accepted parent Review when this arm wraps an earlier arm."""
         ...

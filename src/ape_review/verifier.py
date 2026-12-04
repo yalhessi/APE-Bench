@@ -1,6 +1,7 @@
 """Lean verification for reviewers: edit requests, declaration/span splicing, a cold backend.
 
-`ColdLeanVerifier` compiles with `lake env lean --json` in a read-only reviewed workspace.
+`ColdLeanVerifier` compiles with `lean --json` in Lake's environment for a read-only reviewed
+workspace.
 What it reports, and why each rule exists:
 
 * An edit request is complete or refused; nothing incomplete is compiled as unchanged.
@@ -19,12 +20,16 @@ from __future__ import annotations
 import asyncio
 import difflib
 import json
+import os
 import re
 import tempfile
+import threading
 import time
-from collections import Counter, deque
-from collections.abc import Awaitable, Callable, Iterable, Sequence
+import weakref
+from collections import Counter, OrderedDict, deque
+from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
+from functools import lru_cache
 from pathlib import Path, PurePosixPath
 from typing import Literal
 
@@ -294,7 +299,19 @@ def prepare_edit(
     file = workspace_root / rel
     if not file.is_file():
         raise EditRequestError(f"no file {rel} in the reviewed workspace")
-    original = file.read_text(encoding="utf-8")
+    stat = file.stat()
+    return _prepared(str(file), stat.st_mtime_ns, stat.st_size, stat.st_ino, rel, mode, declaration,
+                     new_declaration, line_start, line_end, replacement)
+
+
+@lru_cache(maxsize=32)
+def _prepared(file: str, mtime_ns: int, size: int, inode: int, rel: str, mode: EditMode,
+              declaration: str | None, new_declaration: str | None, line_start: int | None,
+              line_end: int | None, replacement: str | None) -> PreparedEdit:
+    """One request against one version of a file, spliced once: the verifier and the session's
+    edit record prepare the same request, and only the first reads and parses the file."""
+
+    original = Path(file).read_text(encoding="utf-8")
     if mode == "as_is":
         return PreparedEdit(rel, mode, original, original)
     if mode == "declaration":
@@ -324,8 +341,53 @@ _NO_EDIT_WARRANT = ("No edit was applied: this reports whether the file compiles
                     "It is not evidence for any proposed change.")
 
 
-async def run_lean(command: Sequence[str], cwd: Path, timeout: float) -> tuple[str, str, int]:
-    return await run_command(list(command), cwd=cwd, timeout=timeout)
+async def run_lean(command: Sequence[str], cwd: Path, timeout: float,
+                   env: Mapping[str, str] | None = None) -> tuple[str, str, int]:
+    """The default `Runner`; `env` is laid over this process's environment."""
+
+    return await run_command(list(command), cwd=cwd, timeout=timeout, env=dict(env) if env else None)
+
+
+#: A `KEY=value` line of `lake env`'s output.
+_ENV_LINE_RE = re.compile(r"^(?P<key>[A-Za-z_][A-Za-z0-9_]*)=(?P<value>.*)$")
+#: Workspaces whose Lean environment, `leanOptions` and baselines stay shared in this process.
+SHARED_WORKSPACES = 32
+
+
+class _Shared:
+    """Values shared by every verifier on one workspace, with an `asyncio.Lock` per name.
+
+    A lock belongs to the event loop that uses it, so locks are kept per running loop.
+    """
+
+    def __init__(self) -> None:
+        self.values: dict = {}
+        self._locks: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
+
+    def lock(self, name) -> asyncio.Lock:
+        return self._locks.setdefault(asyncio.get_running_loop(), {}).setdefault(name, asyncio.Lock())
+
+
+_SHARED: OrderedDict[tuple, _Shared] = OrderedDict()
+_SHARED_LOCK = threading.Lock()
+
+
+def _shared(key: tuple) -> _Shared:
+    """The process-wide `_Shared` for `key`, kept for the `SHARED_WORKSPACES` most recently used."""
+
+    with _SHARED_LOCK:
+        shared = _SHARED.setdefault(key, _Shared())
+        _SHARED.move_to_end(key)
+        while len(_SHARED) > SHARED_WORKSPACES:
+            _SHARED.popitem(last=False)
+        return shared
+
+
+def parse_lake_env(stdout: str) -> dict[str, str] | None:
+    """The environment `lake env` prints, or None unless it names the `lean` binary and `LEAN_PATH`."""
+
+    env = {m["key"]: m["value"] for line in stdout.splitlines() if (m := _ENV_LINE_RE.match(line))}
+    return env if env.get("LEAN") and "LEAN_PATH" in env else None
 
 
 @dataclass(frozen=True)
@@ -409,21 +471,38 @@ def parse_imports(code: str) -> list[str]:
 
 @dataclass
 class ColdLeanVerifier:
-    """`LeanVerifier` backed by one `lake env lean --json` process per compile."""
+    """`LeanVerifier` backed by one Lean process per compile.
+
+    With the default runner, every verifier on the same workspace in this process shares what
+    does not depend on the edit: the Lean environment (`lake env`, resolved once per workspace,
+    after which each compile runs the `lean` binary directly instead of paying for `lake env
+    lean`), each library's `leanOptions` (`lake setup-file`, once per library) and each file's
+    baseline (once per file). A custom `runner` keeps all of it private and compiles through
+    `lake env lean`, so a stand-in runner sees every command.
+    """
 
     workspace_root: Path
     base_workspace_root: Path | None = None
     rebuilt_modules: frozenset[str] = frozenset()
     timeout: float = 300.0
-    runner: Runner = run_lean
-    _options: dict[str, dict[str, str]] = field(default_factory=dict, init=False, repr=False)
-    _baselines: dict[str, Diagnostics] = field(default_factory=dict, init=False, repr=False)
-    _locks: dict[str, asyncio.Lock] = field(default_factory=dict, init=False, repr=False)
+    #: None runs `run_lean` and shares the workspace cache; any other runner keeps it private.
+    runner: Runner | None = None
+    _state: _Shared = field(init=False, repr=False)
     _imports: dict[str, list[str] | None] = field(default_factory=dict, init=False, repr=False)
 
     def __post_init__(self) -> None:
         self.workspace_root = Path(self.workspace_root)
         self.rebuilt_modules = frozenset(self.rebuilt_modules)
+        base = os.path.realpath(self.base_workspace_root) if self.base_workspace_root else None
+        self._state = _shared(("verifier", os.path.realpath(self.workspace_root), base, self.rebuilt_modules)) \
+            if self._shares else _Shared()
+
+    @property
+    def _shares(self) -> bool:
+        return self.runner is None
+
+    async def _run(self, command: Sequence[str], root: Path) -> tuple[str, str, int]:
+        return await (self.runner or run_lean)(command, root, self.timeout)
 
     @classmethod
     def from_resolution(cls, resolution, **kwargs) -> ColdLeanVerifier:
@@ -437,68 +516,96 @@ class ColdLeanVerifier:
 
         Asked of files whose imports are all current, so Lake never tries to rebuild in a
         read-only tree: a rebuilt module of the library, else the library root at base. A file
-        reached through the overlay's symlinks resolves to no module (`_unknown`).
+        reached through the overlay's symlinks resolves to no module (`_unknown`). The workspace's
+        Lean environment is resolved alongside, since the first compile needs it next.
         """
 
         library = PurePosixPath(rel_path).parts[0].removesuffix(".lean")
-        if library not in self._options:
+        options, _env = await asyncio.gather(self._library_options(library), self._lean_env(self.workspace_root))
+        return options
+
+    async def _library_options(self, library: str) -> dict[str, str]:
+        """Cached unless every attempt timed out, which says nothing about the library."""
+
+        cached = self._state.values
+        async with self._state.lock(("options", library)):
+            if ("options", library) in cached:
+                return cached[("options", library)]
             rebuilt = [m.replace(".", "/") + ".lean" for m in sorted(self.rebuilt_modules)
                        if m.split(".", 1)[0] == library]
             attempts = [(self.workspace_root, rel) for rel in rebuilt[:1]]
             if self.base_workspace_root is not None:
                 attempts.append((self.base_workspace_root, f"{library}.lean"))
             options: dict[str, str] = {}
+            codes = []
             for root, candidate in attempts:
-                stdout, _stderr, code = await self.runner(["lake", "setup-file", candidate], root, self.timeout)
+                stdout, _stderr, code = await self._run(["lake", "setup-file", candidate], root)
+                codes.append(code)
                 setup = _last_json(stdout) if code == 0 else {}
                 if setup.get("options") and setup.get("name") != "_unknown":
                     options = {k: _option_value(v) for k, v in setup["options"].items()}
                     break
-            self._options[library] = options
-        return self._options[library]
+            if options or not codes or any(code != TIMEOUT_EXIT_CODE for code in codes):
+                cached[("options", library)] = options
+            return options
+
+    async def _lean_env(self, root: Path) -> dict[str, str] | None:
+        """The environment `lake env` gives Lean in `root`, resolved once per workspace in this
+        process; None (compile through `lake env lean`) if it cannot be resolved or the runner
+        is custom. A timed-out resolution is retried; any other failure is final."""
+
+        if not self._shares:
+            return None
+        state = _shared(("lean_env", os.path.realpath(root)))
+        async with state.lock("env"):
+            if "env" not in state.values:
+                stdout, _stderr, code = await run_lean(["lake", "env"], root, self.timeout)
+                if code == TIMEOUT_EXIT_CODE:
+                    return None
+                state.values["env"] = parse_lake_env(stdout) if code == 0 else None
+            return state.values["env"]
 
     async def _compile(self, code: str, options: dict[str, str], *, root: Path | None = None) -> Diagnostics:
         options = dict(options)
         if uses_module_system(code):
             options.setdefault("experimental.module", "true")
         flags = [part for key, value in options.items() for part in ("-D", f"{key}={value}")]
+        root = root or self.workspace_root
+        env = await self._lean_env(root)
         with tempfile.TemporaryDirectory(prefix="ape-review-lean-") as scratch:
             file = Path(scratch) / "Review.lean"
             file.write_text(code, encoding="utf-8")
-            stdout, stderr, code_ = await self.runner(
-                ["lake", "env", "lean", *flags, "--json", str(file)], root or self.workspace_root, self.timeout)
+            arguments = [*flags, "--json", str(file)]
+            if env is not None:
+                stdout, stderr, code_ = await run_lean([env["LEAN"], *arguments], root, self.timeout, env=env)
+            else:
+                stdout, stderr, code_ = await self._run(["lake", "env", "lean", *arguments], root)
         return parse_diagnostics(stdout, stderr, code_)
 
     async def _compile_checked(self, code: str, declarations: Sequence[str],
                                options: dict[str, str]) -> Diagnostics:
-        """Compile with `#print axioms` appended for `declarations`.
-
-        An error on an appended line is the check's, not the code's: dropped when the code has
-        errors of its own (it is their echo), otherwise kept as a warning that the check failed.
-        """
+        """Compile with `#print axioms` appended for `declarations` (`with_axiom_checks`)."""
 
         if not declarations:
             return await self._compile(code, options)
-        last = code.count("\n") + 1
-        checks = "\n".join(f"#print axioms {name}" for name in declarations)
-        diagnostics = await self._compile(f"{code.rstrip()}\n\n{checks}\n", options)
-        own = [m for m in diagnostics.messages if not (m.severity == "error" and (m.line or 0) > last)]
-        if len(own) == len(diagnostics.messages) or any(m.severity == "error" for m in own):
-            return replace(diagnostics, messages=tuple(own))
-        failed = [Message("warning", f"axiom check failed: {m.text}", m.line)
-                  for m in diagnostics.messages if m not in own]
-        returncode = 0 if diagnostics.returncode == 1 else diagnostics.returncode
-        return replace(diagnostics, returncode=returncode, messages=tuple(own + failed))
+        text, last = with_axiom_checks(code, declarations)
+        return settle_axiom_checks(await self._compile(text, options), last)
+
+    def seed_baseline(self, rel_path: str, baseline: Diagnostics) -> None:
+        """Record an already-computed baseline for `rel_path` without overwriting a cached one."""
+
+        if baseline.outcome in ("compiled", "compile_errors"):
+            self._state.values.setdefault(("baseline", rel_path), baseline)
 
     async def _baseline(self, rel_path: str, source: str, options: dict[str, str]) -> Diagnostics:
         """The unedited file's diagnostics, compiled once per file; a run with no answer is retried."""
 
-        async with self._locks.setdefault(rel_path, asyncio.Lock()):
-            if rel_path in self._baselines:
-                return self._baselines[rel_path]
+        async with self._state.lock(("baseline", rel_path)):
+            if ("baseline", rel_path) in self._state.values:
+                return self._state.values[("baseline", rel_path)]
             baseline = await self._compile(source, options)
             if baseline.outcome in ("compiled", "compile_errors"):
-                self._baselines[rel_path] = baseline
+                self._state.values[("baseline", rel_path)] = baseline
             return baseline
 
     async def _snippet_options(self) -> dict[str, str]:
@@ -523,9 +630,10 @@ class ColdLeanVerifier:
         mode = "as_is_compile_check" if as_is else "verified_edit"
         no_success = None if as_is else False
         try:
-            edit = prepare_edit(self.workspace_root, path=path, declaration=declaration,
-                                new_declaration=new_declaration, line_start=line_start,
-                                line_end=line_end, replacement=replacement, as_is=as_is)
+            edit = await asyncio.to_thread(
+                prepare_edit, self.workspace_root, path=path, declaration=declaration,
+                new_declaration=new_declaration, line_start=line_start, line_end=line_end,
+                replacement=replacement, as_is=as_is)
             options = await self._setup_options(edit.rel_path)
             baseline_run = self._baseline(edit.rel_path, edit.original, options)
             if as_is:
@@ -539,12 +647,7 @@ class ColdLeanVerifier:
         except Exception as exc:  # noqa: BLE001 -- any failure to run Lean is the tool's, not the edit's
             return VerifyResult(mode=mode, outcome="tool_error", success=no_success,
                                 error=f"{type(exc).__name__}: {exc}", wall_seconds=time.monotonic() - started)
-        result = _result(mode, current, baseline=baseline, check_axioms=check_axioms and not as_is)
-        if as_is:
-            result.success, result.warrant = None, _NO_EDIT_WARRANT
-        elif baseline.outcome in ("timeout", "environment_failure"):
-            result.environment_note = (f"the unedited file's baseline compile ended in {baseline.outcome}; "
-                                       "every message is attributed to the edit")
+        result = edit_result(mode, current, baseline, as_is=as_is, check_axioms=check_axioms)
         result.wall_seconds = time.monotonic() - started
         return result
 
@@ -560,11 +663,7 @@ class ColdLeanVerifier:
         except Exception as exc:  # noqa: BLE001
             return VerifyResult(mode="snippet", outcome="tool_error", success=False,
                                 error=f"{type(exc).__name__}: {exc}", wall_seconds=time.monotonic() - started)
-        result = _result("snippet", current, baseline=None, check_axioms=check_axioms)
-        if stale:
-            result.environment_note = (
-                "This snippet imports modules that depend on this PR's changes but were not rebuilt "
-                f"({_listing(stale)}); they still hold the base commit's declarations.")
+        result = snippet_result(current, stale, check_axioms=check_axioms)
         result.wall_seconds = time.monotonic() - started
         return result
 
@@ -637,6 +736,55 @@ class ColdLeanVerifier:
                     dependents.add(importer)
                     queue.append(importer)
         return sorted(dependents - self._closure(self.rebuilt_modules))
+
+
+def with_axiom_checks(code: str, declarations: Sequence[str]) -> tuple[str, int]:
+    """`code` with `#print axioms` appended for `declarations`, and the code's own last line."""
+
+    if not declarations:
+        return code, code.count("\n") + 1
+    checks = "\n".join(f"#print axioms {name}" for name in declarations)
+    return f"{code.rstrip()}\n\n{checks}\n", code.count("\n") + 1
+
+
+def settle_axiom_checks(diagnostics: Diagnostics, last: int) -> Diagnostics:
+    """Attribute errors on lines past `last` (the appended checks) to the check, not the code.
+
+    Dropped when the code has errors of its own (they are its echo), otherwise kept as a
+    warning that the check failed.
+    """
+
+    own = [m for m in diagnostics.messages if not (m.severity == "error" and (m.line or 0) > last)]
+    if len(own) == len(diagnostics.messages) or any(m.severity == "error" for m in own):
+        return replace(diagnostics, messages=tuple(own))
+    failed = [Message("warning", f"axiom check failed: {m.text}", m.line)
+              for m in diagnostics.messages if m not in own]
+    returncode = 0 if diagnostics.returncode == 1 else diagnostics.returncode
+    return replace(diagnostics, returncode=returncode, messages=tuple(own + failed))
+
+
+def edit_result(mode, current: Diagnostics, baseline: Diagnostics, *, as_is: bool,
+                check_axioms: bool) -> VerifyResult:
+    """An edit's (or as-is check's) result: `current` split against the unedited `baseline`."""
+
+    result = _result(mode, current, baseline=baseline, check_axioms=check_axioms and not as_is)
+    if as_is:
+        result.success, result.warrant = None, _NO_EDIT_WARRANT
+    elif baseline.outcome in ("timeout", "environment_failure"):
+        result.environment_note = (f"the unedited file's baseline compile ended in {baseline.outcome}; "
+                                   "every message is attributed to the edit")
+    return result
+
+
+def snippet_result(current: Diagnostics, stale: Sequence[str], *, check_axioms: bool) -> VerifyResult:
+    """A snippet's result, naming imported modules that still hold the base commit's build."""
+
+    result = _result("snippet", current, baseline=None, check_axioms=check_axioms)
+    if stale:
+        result.environment_note = (
+            "This snippet imports modules that depend on this PR's changes but were not rebuilt "
+            f"({_listing(stale)}); they still hold the base commit's declarations.")
+    return result
 
 
 def _result(mode, current: Diagnostics, *, baseline: Diagnostics | None, check_axioms: bool) -> VerifyResult:
