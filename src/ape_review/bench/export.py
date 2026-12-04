@@ -30,7 +30,19 @@ A corpus directory holds what a reviewer may consult, shared by every set cut af
     catalogue.json  a ConventionCatalogue whose `cutoff_at` is the latest excerpt timestamp
     manifest.json   sha256 of both, counts, the timestamp range, and the sources read
 
+A set tied to a corpus may also have a diagnostic selection key, written into the set's directory
+beside its other files (which it leaves alone) whenever the set is exported and the key's source
+selection is present, or on its own as `<set>_selection`:
+
+    oracle_selections.json  {"prs": {pr: [convention ids]}}, what a `conventions_fixed` arm delivers
+    selection_key.json      the same selection, the maintainer asks each convention answers, and
+                            the sources read; what `ape-review study selection` scores against
+
+Both are reference-informed (chosen with the maintainer asks in view), so an arm that delivers
+them is a non-deployable upper bound on convention selection, never a reviewer.
+
     python -m ape_review.bench.export smoke2 val_clean35 --out data/ape_review_sets
+    python -m ape_review.bench.export nov10_selection --out data/ape_review_sets
 """
 
 from __future__ import annotations
@@ -89,6 +101,14 @@ CORPORA: dict[str, tuple[str, str]] = {
                            ".ape/august-selector/catalogue.json"),
 }
 
+#: Diagnostic selection keys: `{set: (selection JSON, ask-to-convention key JSON)}`. nov10's is the
+#: August selector's `exact` selection (19 PR-convention pairs over the ten PRs, chosen with the
+#: maintainer asks in view) and its scoring key (which conventions each ask answers).
+SELECTION_KEYS: dict[str, tuple[str, str]] = {
+    "nov10": (".ape/august-selector/exact.json", ".ape/august-selector/scoring-key.json"),
+}
+SELECTION_KEY_SUFFIX = "_selection"
+
 Exposure = Literal["unseen", "gold_read", "worked_example", "pilot_run"]
 
 
@@ -114,10 +134,18 @@ class CorpusSources(StrictModel):
     catalogue_json: Path
 
 
+class SelectionKeySources(StrictModel):
+    #: `{"prs": {pr: [convention ids]}}`, every PR of the set a key.
+    selection_json: Path
+    #: `{ask_id: {"pr": pr, "conventions": [ids], "missed_by_solo": bool}}`.
+    scoring_key_json: Path
+
+
 class ExportSources(StrictModel):
     releases: dict[str, ReleaseSources]
     pull_requests_dir: Path
     corpora: dict[str, CorpusSources] = {}
+    selection_keys: dict[str, SelectionKeySources] = {}
 
     @classmethod
     def under(cls, root: Path = MAIN_CHECKOUT) -> ExportSources:
@@ -128,7 +156,10 @@ class ExportSources(StrictModel):
                              for name, paths in RELEASES.items()},
                    pull_requests_dir=root / PULL_REQUESTS,
                    corpora={name: CorpusSources(excerpts_jsonl=root / history, catalogue_json=root / catalogue)
-                            for name, (history, catalogue) in CORPORA.items()})
+                            for name, (history, catalogue) in CORPORA.items()},
+                   selection_keys={name: SelectionKeySources(selection_json=root / selection,
+                                                             scoring_key_json=root / scoring)
+                                   for name, (selection, scoring) in SELECTION_KEYS.items()})
 
 
 class SetSpec(StrictModel):
@@ -445,6 +476,66 @@ def export_corpus(name: str, sources: ExportSources, out_root: Path, *, force: b
     return json.loads(files["manifest.json"])
 
 
+# --- a diagnostic selection key -------------------------------------------------------------------
+
+
+def build_selection_key(spec: SetSpec, sources: ExportSources) -> dict[str, str]:
+    """`{file name: content}` for a set's selection key. Refused unless the selection names every
+    PR of the set and nothing else, and every convention it or the ask key names is in the set's
+    corpus catalogue."""
+
+    if spec.name not in sources.selection_keys:
+        raise ExportError(f"{spec.name}: no selection key")
+    if spec.corpus is None or spec.corpus not in sources.corpora:
+        raise ExportError(f"{spec.name}: a selection key needs the set's corpus catalogue")
+    source = sources.selection_keys[spec.name]
+    known = {entry.id for entry in corpus_models(sources.corpora[spec.corpus])[1].entries}
+    raw = _json(Path(source.selection_json))
+    selection = raw.get("prs") if isinstance(raw, dict) else None
+    if not isinstance(selection, dict):
+        raise ExportError(f"{source.selection_json}: expected {{'prs': {{pr: [ids]}}}}")
+    wanted = [str(pr) for pr in spec.pr_numbers]
+    if sorted(selection) != sorted(wanted):
+        raise ExportError(f"{spec.name}: the selection names PRs {sorted(selection)}, the set {sorted(wanted)}")
+    asks = _json(Path(source.scoring_key_json))
+    for ask_id, row in sorted(asks.items()):
+        if str(row.get("pr")) not in wanted:
+            raise ExportError(f"{source.scoring_key_json}: ask {ask_id} is on PR {row.get('pr')}, not in {spec.name}")
+    named = {i for ids in selection.values() for i in ids} | {i for row in asks.values() for i in row["conventions"]}
+    if unknown := sorted(named - known):
+        raise ExportError(f"{spec.name}: conventions {unknown} are not in the {spec.corpus} catalogue")
+    prs = {pr: list(selection[pr]) for pr in wanted}
+    oracle = json.dumps({"prs": prs}, indent=2) + "\n"
+    key = {
+        "set": spec.name,
+        "deployable": False,
+        "rule": ("reference-informed: the conventions each PR's review should be told, chosen with the "
+                 "maintainer asks in view; an arm delivering them is a non-deployable upper bound"),
+        "prs": prs,
+        "ask_links": {ask_id: {"pr": str(row["pr"]), "conventions": list(row["conventions"]),
+                               "missed_by_solo": bool(row.get("missed_by_solo"))}
+                      for ask_id, row in sorted(asks.items())},
+        "counts": {"prs": len(prs), "prs_with_conventions": sum(bool(ids) for ids in prs.values()),
+                   "pairs": sum(map(len, prs.values())), "asks_linked": len(asks)},
+        "files": {"oracle_selections.json": sha256_bytes(oracle.encode("utf-8"))},
+        "sources": {name: {"path": str(path), "sha256": sha256_bytes(Path(path).read_bytes())}
+                    for name, path in (("selection", source.selection_json), ("scoring_key", source.scoring_key_json),
+                                       ("excerpts", sources.corpora[spec.corpus].excerpts_jsonl),
+                                       ("catalogue", sources.corpora[spec.corpus].catalogue_json))},
+    }
+    return {"oracle_selections.json": oracle, "selection_key.json": json.dumps(key, indent=2, sort_keys=True) + "\n"}
+
+
+def export_selection_key(name: str, sources: ExportSources, out_root: Path, *, force: bool = False) -> dict[str, Any]:
+    """Write set `name`'s selection key into `<out_root>/<name>/` and return it."""
+
+    if name not in SETS:
+        raise ExportError(f"no set named {name!r}")
+    files = build_selection_key(SETS[name], sources)
+    _write_dir(Path(out_root) / name, files, force=force)
+    return json.loads(files["selection_key.json"])
+
+
 # --- writing --------------------------------------------------------------------------------------
 
 
@@ -609,8 +700,14 @@ def _write_dir(out: Path, files: Mapping[str, str], *, force: bool) -> Path:
     return out
 
 
+def has_selection_key(name: str, sources: ExportSources) -> bool:
+    """Set `name` has a selection key and its source selection is on disk."""
+    return name in sources.selection_keys and Path(sources.selection_keys[name].selection_json).is_file()
+
+
 def export_set(spec: SetSpec, sources: ExportSources, out_root: Path, *, force: bool = False) -> dict[str, Any]:
-    """Write `spec` under `<out_root>/<name>/` and return its manifest.
+    """Write `spec` under `<out_root>/<name>/` and return its manifest; with it, the set's selection
+    key when it has one whose source is present (the manifest does not list it).
 
     The written `cases.jsonl` is read back through `load_cases` at its recorded digest."""
 
@@ -618,13 +715,16 @@ def export_set(spec: SetSpec, sources: ExportSources, out_root: Path, *, force: 
     out = _write_dir(Path(out_root) / spec.name, files, force=force)
     manifest = json.loads(files["manifest.json"])
     load_cases(out / "cases.jsonl", expected_sha256=manifest["files"]["cases.jsonl"])
+    if has_selection_key(spec.name, sources):
+        _write_dir(out, build_selection_key(spec, sources), force=force)
     return manifest
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="python -m ape_review.bench.export", description=__doc__.split("\n\n")[0])
-    parser.add_argument("sets", nargs="+", choices=sorted(SETS) + sorted(CORPORA), metavar="NAME",
-                        help=f"case sets {sorted(SETS)} or corpora {sorted(CORPORA)}")
+    keys = [f"{name}{SELECTION_KEY_SUFFIX}" for name in sorted(SELECTION_KEYS)]
+    parser.add_argument("sets", nargs="+", choices=sorted(SETS) + sorted(CORPORA) + keys, metavar="NAME",
+                        help=f"case sets {sorted(SETS)}, corpora {sorted(CORPORA)} or selection keys {keys}")
     parser.add_argument("--out", type=Path, default=Path("data/ape_review_sets"))
     parser.add_argument("--source-root", type=Path, default=MAIN_CHECKOUT,
                         help="checkout holding inputs/, results/, .ape/ and data/pull_requests (read only)")
@@ -633,6 +733,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     sources = ExportSources.under(args.source_root)
     try:
         for name in args.sets:
+            if name.endswith(SELECTION_KEY_SUFFIX) and name.removesuffix(SELECTION_KEY_SUFFIX) in SELECTION_KEYS:
+                key = export_selection_key(name.removesuffix(SELECTION_KEY_SUFFIX), sources, args.out, force=args.force)
+                print(json.dumps({"selection_key": key["set"], "dir": str(args.out / key["set"]),
+                                  "files": key["files"], "counts": key["counts"]}, indent=2))
+                continue
             if name in CORPORA:
                 manifest = export_corpus(name, sources, args.out, force=args.force)
                 print(json.dumps({"corpus": name, "dir": str(args.out / name), "files": manifest["files"],
@@ -640,7 +745,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 continue
             manifest = export_set(SETS[name], sources, args.out, force=args.force)
             print(json.dumps({"set": name, "dir": str(args.out / name), "files": manifest["files"],
-                              "counts": manifest["counts"]}, indent=2))
+                              "counts": manifest["counts"],
+                              "selection_key": has_selection_key(name, sources)}, indent=2))
     except ExportError as exc:
         print(f"export: {exc}", file=sys.stderr)
         return 2

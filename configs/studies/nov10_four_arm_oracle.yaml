@@ -1,0 +1,46 @@
+# Four arms: three of nov10_two_model_repl's, unchanged (so their 60 sealed cells are shared through
+# the archive and only the new arm is outstanding), and conventions_oracle. conventions_ranked is
+# left out so each blind judging packet holds the same four reviews.
+#
+# conventions_oracle is a NON-DEPLOYABLE UPPER-BOUND DIAGNOSTIC, not a reviewer. It skips selection
+# and delivers, as raw sentences, the August selector's reference-informed `exact` selection: the 19
+# PR-convention pairs chosen with the maintainer asks in view (written by `python -m
+# ape_review.bench.export nov10`, or `nov10_selection` alone; 41930's empty list delivers nothing). Read against conventions_raw it bounds what
+# better selection alone could add; read against solo, what the frozen catalogue's sentences can do
+# when the right ones arrive. nov10_two_model_repl.yaml stays the record of what ran.
+study_id: nov10_four_arm_oracle
+cases: nov10
+models: [opus_5_5, elm_gpt_6_2_sol]
+scaffolds: [claude_code_sub]
+samples: 1
+cutoff_policy: pr_opening
+baseline_arm: solo
+execution:
+  max_concurrency: 12
+  per_route_concurrency: {subscription: 4, provider: 8}
+  judge_concurrency: 8
+scorer:
+  matcher_model: opus_5_5
+  matcher_scaffold: claude_code_sub
+  num_readers: 2
+  rubrics: [issue_v1, resolution_v1]
+  reading_budgets: [5, 10, null]
+  anchor_arm: solo
+arms:
+  - name: solo
+    reviewer: solo
+    config: {}
+  - name: history
+    reviewer: solo
+    config: {enable_history: true}
+  - name: conventions_raw
+    reviewer: conventions
+    config:
+      catalogue_path: data/ape_review_sets/august_2025_shared/catalogue.json
+      delivery_mode: raw_sentences
+  # Non-deployable: reference-informed selection (see the header).
+  - name: conventions_oracle
+    reviewer: conventions_fixed
+    config:
+      catalogue_path: data/ape_review_sets/august_2025_shared/catalogue.json
+      selections_path: data/ape_review_sets/nov10/oracle_selections.json

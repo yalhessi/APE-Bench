@@ -716,6 +716,38 @@ def verifier_backend(inputs: RunInputs) -> str:
 # --- one archived generation ---------------------------------------------------------------------
 
 
+def case_runtime(pr: PRInput, inputs: RunInputs, *, archive_root: Path, mock: bool,
+                 workspaces_root: Path | None = None, corpora: Mapping[str, Path] | None = None,
+                 parent_review: Review | None = None, run_dir: Path | None = None,
+                 workspace: bool = True) -> LocalRuntime:
+    """The `LocalRuntime` one generation's steps run in: mock, or each role under the `ape` scaffold
+    its recorded configs describe. Shared steps are cached under `<archive_root>/.cache`, scoped by
+    `step_scope(inputs)`, so every caller of the same generation shares them. In ape mode the PR's
+    reviewed workspace and its Lean verifier are resolved unless `workspace` is False (a run whose
+    steps never touch the workspace)."""
+
+    from ape_review.knowledge import parse_timestamp
+
+    common = dict(cache_dir=Path(archive_root) / ".cache", generation_id=inputs.generation_id,
+                  cutoff_at=parse_timestamp(inputs.cutoff_at) if inputs.cutoff_at else None,
+                  parent_review=parent_review, exclude_pr=pr.pr_number,
+                  changed_files=[change.path for change in pr.changed_files], corpora=corpora,
+                  step_scope=step_scope(inputs, mode="mock" if mock else "ape"))
+    if mock:
+        return LocalRuntime(mock_responder=mock_answer, **common)
+    backend = verifier_backend(inputs)
+    if not workspace:
+        return LocalRuntime(role_configs=role_configs(inputs), verifier_backend=backend, run_dir=run_dir, **common)
+    from ape_review.verifier_server import make_verifier
+    from ape_review.workspaces import resolve_reviewed_workspace
+
+    resolved = resolve_reviewed_workspace(pr, workspaces_root=workspaces_root)
+    return LocalRuntime(role_configs=role_configs(inputs), workspace_root=resolved.workspace_root,
+                        lean=make_verifier(backend, resolved.workspace_root, resolved.base_workspace_root,
+                                           resolved.rebuilt_modules),
+                        verifier_backend=backend, run_dir=run_dir, **common)
+
+
 async def review_archived(pr: PRInput, inputs: RunInputs, *, archive_root: Path, mock: bool,
                           workspaces_root: Path | None = None,
                           corpora: Mapping[str, Path] | None = None) -> Review:
@@ -727,7 +759,6 @@ async def review_archived(pr: PRInput, inputs: RunInputs, *, archive_root: Path,
     recorded configs describe, over the PR's reviewed workspace.
     """
 
-    from ape_review.knowledge import parse_timestamp
     from ape_review.reviewers import build_reviewer  # the reviewers import this module
 
     if (pr.case_id, pr.patch_sha256) != (inputs.case_id, inputs.patch_sha256):
@@ -736,24 +767,11 @@ async def review_archived(pr: PRInput, inputs: RunInputs, *, archive_root: Path,
     parent = (RunArchive.load_verified(archive_root / inputs.parent_generation_id)[1].review
               if inputs.parent_generation_id else None)
     reviewer = build_reviewer(inputs.reviewer, inputs.effective_config)
-    common = dict(cache_dir=archive_root / ".cache", generation_id=inputs.generation_id,
-                  cutoff_at=parse_timestamp(inputs.cutoff_at) if inputs.cutoff_at else None,
-                  parent_review=parent, exclude_pr=pr.pr_number,
-                  changed_files=[change.path for change in pr.changed_files], corpora=corpora,
-                  step_scope=step_scope(inputs, mode="mock" if mock else "ape"))
 
     async def produce() -> Review:
-        if mock:
-            return await reviewer.review(pr, LocalRuntime(mock_responder=mock_answer, **common))
-        from ape_review.verifier_server import make_verifier
-        from ape_review.workspaces import resolve_reviewed_workspace
-
-        resolved = resolve_reviewed_workspace(pr, workspaces_root=workspaces_root)
-        backend = verifier_backend(inputs)
-        ctx = LocalRuntime(role_configs=role_configs(inputs), workspace_root=resolved.workspace_root,
-                           lean=make_verifier(backend, resolved.workspace_root, resolved.base_workspace_root,
-                                              resolved.rebuilt_modules),
-                           verifier_backend=backend, run_dir=archive_root / inputs.generation_id / "ape", **common)
+        ctx = case_runtime(pr, inputs, archive_root=archive_root, mock=mock, workspaces_root=workspaces_root,
+                           corpora=corpora, parent_review=parent,
+                           run_dir=None if mock else archive_root / inputs.generation_id / "ape")
         return await reviewer.review(pr, ctx)
 
     return await run_archived(archive_root, inputs, produce)

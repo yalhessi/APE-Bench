@@ -81,6 +81,9 @@ class CaseSetConfig(StrictModel):
     #: `HistoryStore` JSONL corpora the gated `history_search` / `zulip_search` tools read.
     history_path: Path | None = None
     zulip_path: Path | None = None
+    #: JSON `{"prs": {pr: [convention ids]}}` (or `{case_id: [ids]}`) that `study selection` scores
+    #: convention selection against. Reference-informed: the benchmark reads it, no reviewer does.
+    selection_key_path: Path | None = None
 
     def corpora(self) -> dict[str, Path]:
         """`{tool: corpus path}` for the corpora this case set names."""

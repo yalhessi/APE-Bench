@@ -4,7 +4,8 @@
 # Titles withheld and only review-time-verified descriptions shown, as in November. Every PR was run
 # in November, so dev-exposed. Exported by `python -m ape_review.bench.export nov10`; the history
 # corpus by `python -m ape_review.bench.export august_2025_shared` (cut 2025-08-19T09:43:53Z, before
-# the first PR opened).
+# the first PR opened). The selection key (written with the set, or by `... export nov10_selection`) is the August selector's
+# reference-informed `exact` selection, 19 PR-convention pairs, for `ape-review study selection`.
 name: nov10
 cases_jsonl: data/ape_review_sets/nov10/cases.jsonl
 cases_sha256: fd64aec2112bc55e4a761ea9d8905147f3f98f5ef2b47118590c5a4f048bc96c
@@ -13,3 +14,4 @@ gold_path: data/ape_review_sets/nov10/gold.jsonl
 strata_path: data/ape_review_sets/nov10/strata.jsonl
 cutoffs_path: data/ape_review_sets/nov10/cutoffs.json
 history_path: data/ape_review_sets/august_2025_shared/history.jsonl
+selection_key_path: data/ape_review_sets/nov10/selection_key.json

@@ -8,10 +8,14 @@
     ape-review study run    STUDY (--mock | --execute) [--max-concurrency N]
     ape-review study score  STUDY (--mock | --execute) [--out READINGS.jsonl] [--max-concurrency N]
     ape-review study report STUDY [--readings READINGS.jsonl] [--baseline ARM] [--format md|json] [--out F]
+    ape-review study selection STUDY [--key KEY.json] [--format md|json] [--run (--mock | --execute)]
 
 Spending is opt-in: `pr`, `study run` and `study score` need `--execute`, or `--mock` for a
 zero-spend pass through the same path (`runtime.mock_answer` answers every step; the mock judge
-credits a fixed pattern). `study plan` and `study report` never spend. Exit status 2 is a usage
+credits a fixed pattern). `study plan` and `study report` never spend, nor does `study selection`
+without `--run`: it scores the convention selections sealed reviews recorded against the case set's
+selection key. With `--run` it runs only the convention arms' selection (select, and the filter
+where the arm has one; never the review step or the judge) and needs `--mock` or `--execute`. Exit status 2 is a usage
 error, 1 a refused or failed run.
 
 Every review is sealed under `--archive-root/<generation_id>/` (`inputs.json`, `review.json`,
@@ -41,8 +45,8 @@ from importlib import import_module
 from pathlib import Path
 from typing import Any
 
-from ape_review.archive import ArchiveError, RunInputs
-from ape_review.runtime import LocalRuntime, load_prompt, review_archived, scaffold_config
+from ape_review.archive import ArchiveError, RunArchive, RunInputs
+from ape_review.runtime import LocalRuntime, case_runtime, load_prompt, review_archived, scaffold_config
 from ape_review.schema import FileChange, PRInput, Review, TextProvenance, sha256_bytes
 
 class CliError(Exception):
@@ -513,6 +517,129 @@ def cmd_report(args: argparse.Namespace, hooks: RuntimeHooks) -> int:
     return 0
 
 
+def cmd_selection(args: argparse.Namespace, hooks: RuntimeHooks) -> int:
+    """Score each convention arm's selection against a selection key, stage by stage
+    (`bench.selection`): from the study's sealed reviews, or with `--run` from selection-only runs.
+
+    A selection-only run executes the arm's own `selection()` under the cell's own identity (its
+    parent generation included), so its select step shares the `conventions_select` cache with the
+    full reviews. `--execute` takes a sealed cell's selection from its review instead of running it
+    again, unless the mock sealed that review; `--mock` runs every cell. Each trace is kept as
+    `selection/<mode>/traces/<generation_id>.json` (mode `mock` or `run`, never mixed) and read back
+    on the next run, attributed to the current plan's cell. Blocking file work runs off the loop.
+    """
+    from ape_review.bench.selection import (
+        SelectionTrace,
+        archived_traces,
+        load_selection_key,
+        score_selection,
+        selection_trace,
+    )
+    from ape_review.bench.study import run_study
+    from ape_review.reviewers import build_reviewer, get_reviewer_class
+
+    if args.run != (args.mock or args.execute):
+        raise CliError("--run needs --mock or --execute, and --mock or --execute needs --run")
+    study, case_set, cases = _load_study(args)
+    key_path = args.key or case_set.selection_key_path
+    if key_path is None:
+        raise CliError(f"{case_set.name} names no selection_key_path; give --key")
+    key = load_selection_key(Path(key_path))
+    selecting = {arm.name for arm in study.arms if hasattr(get_reviewer_class(arm.reviewer), "selection")}
+    if not selecting:
+        raise CliError(f"{study.study_id} has no arm whose reviewer makes a convention selection")
+    plan = _plan(args, study, case_set, cases)
+    cells = [cell for cell in plan.cells if cell.arm in selecting]
+    case_of, arm_of = {c.case_id: c for c in cases}, {a.name: a for a in study.arms}
+    pr_of = {c.case_id: c.pr_number for c in cases}
+    study_dir = _study_dir(args, study)
+
+    def label(cell: Any) -> str:
+        return f"{cell.model}/{cell.arm}/{_named([cell.case_id], cases)}"
+
+    if not args.run:
+        source = "archive"
+        traces, unsealed = archived_traces(cells, args.archive_root, pr_of=pr_of)
+        missing = [label(cell) for cell in unsealed]
+    else:
+        source = "mock" if args.mock else "run"
+        traces, todo = [], []
+        for cell in cells:
+            if (saved := study_dir.read_selection_trace(source, cell.generation_id)) is not None:
+                traces.append(SelectionTrace.model_validate(saved).for_cell(
+                    cell, pr_number=pr_of.get(cell.case_id), source=source))
+                continue
+            if args.execute and cell.already_cached:  # its sealed review already recorded the selection
+                sealed = archived_traces([cell], args.archive_root, pr_of=pr_of)[0]
+                if sealed and sealed[0].source == "archive":  # never a review the mock sealed
+                    traces += sealed
+                    continue
+            todo.append(cell.model_copy(update={"already_cached": False}))
+        corpora = case_set.corpora()
+
+        def reviewer_for(cell: Any) -> tuple[Any, Any]:
+            inputs = arm_inputs(args.configs_root, arm=arm_of[cell.arm], model=cell.model, scaffold=cell.scaffold,
+                                case=case_of[cell.case_id], sample_index=cell.sample_index, cutoff_at=cell.cutoff_at,
+                                parent_generation_id=cell.parent_generation_id, corpora=corpora)
+            if inputs.generation_id != cell.generation_id:
+                raise RuntimeError(f"{cell.arm}/{cell.case_id}: configs changed since planning; plan again")
+            return inputs, build_reviewer(inputs.reviewer, inputs.effective_config)
+
+        if args.execute and (blocked := [label(c) for c in todo if c.case_id in plan.missing_workspaces
+                                         and reviewer_for(c)[1].selection_uses_workspace()]):
+            raise CliError(f"refusing --execute: no reviewed workspace for the filter of {', '.join(blocked)}")
+
+        def runtime_for(cell: Any) -> tuple[Any, Any, Any]:
+            inputs, reviewer = reviewer_for(cell)
+            parent = None
+            if cell.parent_generation_id is not None:  # the sealed parent, as review_archived reads it
+                try:
+                    parent = RunArchive.load_verified(args.archive_root / cell.parent_generation_id)[1].review
+                except Exception:  # a selection never reads its parent; an unsealed one is not needed
+                    parent = None
+            ctx = case_runtime(case_of[cell.case_id], inputs, archive_root=args.archive_root, mock=args.mock,
+                               workspaces_root=args.workspaces_root, corpora=corpora, parent_review=parent,
+                               run_dir=None if args.mock else study_dir.selection_sessions_dir(cell.generation_id),
+                               workspace=reviewer.selection_uses_workspace())
+            return inputs, reviewer, ctx
+
+        async def select(cell: Any) -> SelectionTrace:
+            inputs, reviewer, ctx = await asyncio.to_thread(runtime_for, cell)
+            case = case_of[cell.case_id]
+            chosen = await reviewer.selection(case, ctx)
+            trace = selection_trace(cell, pr_number=case.pr_number, effective_config=inputs.effective_config,
+                                    intermediate=chosen.intermediate, source=source,
+                                    steps=[step.model_dump(mode="json") for step in ctx.trace])
+            await asyncio.to_thread(study_dir.write_selection_trace, source, trace)
+            return trace
+
+        progress, done = _Progress(), [0]
+
+        def on_event(event: str, cell: Any, payload: Any) -> None:
+            done[0] += event in ("done", "failed")
+            progress.line(f"{done[0]}/{len(todo)} selections", f"{event} {label(cell)}"
+                          + (f": {payload}" if event == "failed" else ""))
+
+        bucket_limits, buckets_for = _pool(study, args.configs_root)
+        try:
+            results = asyncio.run(run_study(
+                plan.model_copy(update={"cells": todo}), select, execute=args.execute, mock=args.mock,
+                max_concurrency=_cap(args, study.execution.max_concurrency), bucket_limits=bucket_limits,
+                buckets_for=buckets_for, on_event=on_event)) if todo else {}
+        finally:
+            _close_lean_servers()
+        traces += [result for result in results.values() if isinstance(result, SelectionTrace)]
+        missing = [label(cell) for cell in todo if not isinstance(results.get(cell.generation_id), SelectionTrace)]
+
+    order = {cell.generation_id: n for n, cell in enumerate(cells)}
+    traces.sort(key=lambda trace: order[trace.generation_id])
+    card = score_selection(study.study_id, traces, key, key_path=str(key_path), missing=missing)
+    markdown, json_text = card.to_markdown(), card.to_json()
+    study_dir.write_selection_scorecard(source, markdown, json_text)
+    print(json_text if args.format == "json" else markdown, end="")
+    return 1 if args.run and missing else 0
+
+
 # --- Parser ------------------------------------------------------------------------------------
 
 
@@ -552,7 +679,8 @@ def build_parser() -> argparse.ArgumentParser:
     study = commands.add_parser("study", help="plan, run, score or report a study").add_subparsers(
         dest="study_command", required=True)
     for name, handler, spends in (("plan", cmd_plan, False), ("status", cmd_status, False),
-                                  ("run", cmd_run, True), ("score", cmd_score, True), ("report", cmd_report, False)):
+                                  ("run", cmd_run, True), ("score", cmd_score, True), ("report", cmd_report, False),
+                                  ("selection", cmd_selection, False)):
         sub = study.add_parser(name, parents=[common])
         sub.add_argument("study", help="study name under configs/studies, or a YAML path")
         sub.add_argument("--studies-root", type=Path, default=Path(".ape/ape_review/studies"),
@@ -573,6 +701,14 @@ def build_parser() -> argparse.ArgumentParser:
     report.add_argument("--format", choices=("md", "json"), default="md")
     report.add_argument("--out", type=Path)
     report.add_argument("--n-boot", type=int, default=2000)
+    selection = study.choices["selection"]
+    selection.add_argument("--key", type=Path, help="selection key JSON (default: the case set's selection_key_path)")
+    selection.add_argument("--format", choices=("md", "json"), default="md")
+    selection.add_argument("--run", action="store_true",
+                           help="run the convention arms' selection only (select and filter), with --mock or --execute")
+    spend = selection.add_mutually_exclusive_group()
+    spend.add_argument("--mock", action="store_true", help="zero-spend selection run")
+    spend.add_argument("--execute", action="store_true", help="spend on the selection steps")
     return parser
 
 

@@ -9,6 +9,10 @@
       readings.jsonl  one {"arm": ..., "reading": ...} per line, appended as each packet is read
       report.md       the report
       report.json
+      selection/      `study selection`. Per selection-only mode (`mock`, or `run` for --execute),
+                      kept apart: <mode>/traces/<generation_id>.json, each cell's trace;
+                      run/sessions/<generation_id>/, a real run's step sessions. Scorecards in
+                      <source>/scorecard.{md,json} (source `archive`, `mock` or `run`)
 
 The sealed runs stay in the shared archive, keyed by generation id; `cells/` only points at them,
 so two studies that share a generation share its run. Whole files are replaced atomically;
@@ -92,6 +96,7 @@ class StudyDir:
         self.readings_path = self.path / "readings.jsonl"
         self.report_md_path = self.path / "report.md"
         self.report_json_path = self.path / "report.json"
+        self.selection_dir = self.path / "selection"
 
     def ensure(self) -> StudyDir:
         for directory in (self.path, self.cells_dir, self.judge_dir):
@@ -141,6 +146,38 @@ class StudyDir:
             outstanding_sessions=plan.outstanding_sessions - done, failed_cells=failed,
             readings_count=len(self.load_readings()) if readings_count is None else readings_count,
             report_ready=self.report_ready, study_dir=str(self.path), archive_root=str(archive_root))
+
+    # --- selection/ ---------------------------------------------------------------------------------
+
+    SELECTION_MODES = ("mock", "run")
+
+    def selection_trace_path(self, mode: str, generation_id: str) -> Path:
+        if mode not in self.SELECTION_MODES:
+            raise ValueError(f"selection mode {mode!r} is not one of {self.SELECTION_MODES}")
+        return (self.selection_dir / mode / "traces"
+                / f"{safe_segment(generation_id, 'generation_id')}.json")
+
+    def write_selection_trace(self, mode: str, trace: StrictModel) -> Path:
+        path = self.selection_trace_path(mode, trace.generation_id)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        _atomic_write(path, trace.model_dump_json(indent=2) + "\n")
+        return path
+
+    def read_selection_trace(self, mode: str, generation_id: str) -> dict[str, Any] | None:
+        """A selection-only run's saved trace, as JSON; None when it has none."""
+        path = self.selection_trace_path(mode, generation_id)
+        return json.loads(path.read_text(encoding="utf-8")) if path.is_file() else None
+
+    def selection_sessions_dir(self, generation_id: str) -> Path:
+        """Where a real (`run`) selection-only run keeps one cell's step sessions."""
+        return self.selection_dir / "run" / "sessions" / safe_segment(generation_id, "generation_id")
+
+    def write_selection_scorecard(self, source: str, markdown: str, json_text: str) -> tuple[Path, Path]:
+        out = self.selection_dir / safe_segment(source, "source")
+        out.mkdir(parents=True, exist_ok=True)
+        _atomic_write(out / "scorecard.md", markdown)
+        _atomic_write(out / "scorecard.json", json_text)
+        return out / "scorecard.md", out / "scorecard.json"
 
     # --- cells/ -------------------------------------------------------------------------------------
 
