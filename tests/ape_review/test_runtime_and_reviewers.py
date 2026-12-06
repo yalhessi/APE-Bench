@@ -577,6 +577,7 @@ def test_codex_subscription_tasks_and_native_file_tools_end_to_end(tmp_path):
     ws_attempt.mkdir()
     outside_gold = ws_attempt / "gold.json"
     outside_gold.write_text('{"secret": "SECRET_GOLD_ASK"}\n', encoding="utf-8")
+    (reviewed_repo / "Mathlib" / "leak.json").symlink_to(outside_gold)
 
     ws_task = create_task_from_data(workspace_payload(reviewed_repo), config.model_copy(deep=True))
     pkt_data = {
@@ -633,7 +634,36 @@ def test_codex_subscription_tasks_and_native_file_tools_end_to_end(tmp_path):
             assert deep_search["success"] is True and deep_search["files_with_matches"] == 1
             assert deep_search["results"][0]["path"] == "target/Mathlib/Foo.lean"
 
-            for escape_path in (str(outside_gold), str(ws_attempt / "*.json"), "../*", "../gold.json"):
+            file_search_res = (await client.call_tool(
+                "file_search", {"pattern": "*.lean", "directory_path": "target"})).structured_content
+            assert file_search_res["success"] is True
+            assert "target/Mathlib/Foo.lean" in {r["path"] for r in file_search_res["results"]}
+
+            leak_read = (await client.call_tool(
+                "file_read", {"file_path": "target/Mathlib/leak.json"})).structured_content
+            assert leak_read["success"] is False
+            assert "SECRET_GOLD_ASK" not in json.dumps(leak_read)
+
+            leak_content = (await client.call_tool(
+                "content_search", {"content_pattern": "SECRET_GOLD_ASK", "path": "target"})).structured_content
+            assert leak_content["success"] is True and leak_content["files_with_matches"] == 0
+            assert "SECRET_GOLD_ASK" not in json.dumps(leak_content)
+            assert "leak.json" not in json.dumps(leak_content)
+
+            leak_files = (await client.call_tool(
+                "file_search", {"pattern": "*.json", "directory_path": "target"})).structured_content
+            assert leak_files["success"] is True and leak_files["results"] == []
+            assert "leak.json" not in json.dumps(leak_files)
+            assert "gold.json" not in json.dumps(leak_files)
+
+            for escape_path in (
+                str(outside_gold),
+                str(ws_attempt / "*.json"),
+                "../*",
+                "../gold.json",
+                "target/Mathlib/leak.json",
+                "target/**/*.json",
+            ):
                 escaped = (await client.call_tool(
                     "content_search", {"content_pattern": "SECRET_GOLD_ASK", "path": escape_path})).structured_content
                 assert escaped["success"] is False

@@ -200,7 +200,7 @@ else:
 def project(tmp_path):
     repo = tmp_path / "project with spaces"
     repo.mkdir()
-    git(repo, "init", "-q", "-b", "develop")
+    git(repo, "init", "-q", "-b", "ape-review")
     git(repo, "config", "user.name", "Fixture")
     git(repo, "config", "user.email", "fixture@example.org")
     hooks = repo / ".claude/hooks"
@@ -275,7 +275,7 @@ def test_codex_lifecycle(project):
     assert "dirty" in spawn(project, "finish", "worker", ok=False).stderr and (wt / "unsaved").is_file()
     spawn(project, "finish", "worker", "--force")
     assert not wt.exists() and not state.exists() and str(wt) not in git(project, "worktree", "list")
-    assert git(project, "rev-parse", "worker") == git(project, "rev-parse", "develop")
+    assert git(project, "rev-parse", "worker") == git(project, "rev-parse", "ape-review")
 
 
 @pytest.mark.parametrize("with_brief", [False, True])
@@ -415,7 +415,7 @@ def committed_topic(project):
     (project / "sample").write_text("feature implementation\n")
     git(project, "commit", "-qam", "implement gate")
     tip = git(project, "rev-parse", "HEAD")
-    git(project, "switch", "-q", "develop")
+    git(project, "switch", "-q", "ape-review")
     return tip
 
 
@@ -429,7 +429,7 @@ def test_review_both_axes_in_parallel_at_branch_tip(project, runner):
     before = git(project, "worktree", "list", "--porcelain")
     out = project.parent / "review output"
     options = ["--sandbox", "read-only"] if runner == "codex" else []
-    result = spawn(project, "review", "topic/review", "--base", "develop", "--runner", runner,
+    result = spawn(project, "review", "topic/review", "--base", "ape-review", "--runner", runner,
                    "--brief", project.parent / "brief", "--out", out, "--model", "m", "--effort", "high",
                    *options, BARRIER="1")
     assert git(project, "worktree", "list", "--porcelain") == before
@@ -466,8 +466,8 @@ def test_review_both_axes_in_parallel_at_branch_tip(project, runner):
 
 @pytest.mark.parametrize("runner", ["codex", "claude"])
 def test_review_refuses_bad_refs_and_empty_diff_before_dispatch(project, runner):
-    for branch, base, message in (("missing", "develop", "unknown review ref"), ("develop", "bad", "unknown base ref"),
-                                  ("develop", "develop", "empty diff")):
+    for branch, base, message in (("missing", "ape-review", "unknown review ref"), ("ape-review", "bad", "unknown base ref"),
+                                  ("ape-review", "ape-review", "empty diff")):
         result = spawn(project, "review", branch, "--runner", runner, "--base", base, "--issue", "42", ok=False)
         assert message in result.stderr
     assert not list((project.parent / "calls").iterdir())
@@ -475,7 +475,6 @@ def test_review_refuses_bad_refs_and_empty_diff_before_dispatch(project, runner)
 
 @pytest.mark.parametrize("runner", ["codex", "claude"])
 def test_untracked_only_review_skips_spec(project, runner):
-    git(project, "branch", "ape-review")
     (project / "new file").write_text("untracked implementation\n")
     result = spawn(project, "review", "HEAD", "--runner", runner)
     assert result.stdout.endswith("## Spec\n\nNo spec provided\n")
@@ -491,6 +490,7 @@ def test_untracked_only_review_skips_spec(project, runner):
 
 @pytest.mark.parametrize("failed", ["standards", "spec"])
 def test_review_issue_and_axis_failure(project, failed):
+    git(project, "branch", "-m", "ape-review", "develop")
     (project / "sample").write_text("staged line\n")
     git(project, "add", "sample")
     with (project / "sample").open("a") as stream:

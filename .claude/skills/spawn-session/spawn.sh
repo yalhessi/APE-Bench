@@ -408,7 +408,7 @@ case "$action" in
   start|review)
     [[ -n $topic ]] || usage_error "usage: spawn.sh $action <topic-or-ref> [options]"
     shift 2
-    if [[ $action == start ]]; then runner=claude base=develop; else runner=codex base=''; fi
+    if [[ $action == start ]]; then runner=claude base=ape-review; else runner=codex base=''; fi
     options "$@"
     if [[ $action == start ]]; then start; else
       source "$(dirname "${BASH_SOURCE[0]}")/review.sh"

@@ -26,7 +26,7 @@ spawn="$(git rev-parse --show-toplevel)/.claude/skills/spawn-session/spawn.sh"
 - Supply `--issue N`, `--brief FILE`, or both. An issue supplies its title, labels and body
   through authenticated `gh` and adds `Refs #N` to the worker's commit instructions.
   `APE_GH_REPO` overrides `yalhessi/APE-Bench`.
-- `start --base` defaults to `develop` for new branches. `review --base` defaults to `ape-review` when available, then `develop`.
+- `start --base` defaults to `ape-review` for new branches. `review --base` defaults to `ape-review` when available, then `develop`.
   An existing topic branch or worktree is reused. A live worker owns its worktree, and `APE_SPAWNED_BY` blocks recursive starts.
   Workers commit on their topic and hand back hashes, measurements and open decisions.
   Paid runs require the user's authorization for the exact command.
