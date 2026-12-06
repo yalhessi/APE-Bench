@@ -4,8 +4,8 @@ Codex Scaffold Configuration Models
 Codex Scaffold configuration models, inherit from BaseScaffoldConfig and add Codex-specific configurations.
 """
 
-from typing import List, Optional
-from pydantic import Field
+from typing import List, Literal, Optional
+from pydantic import Field, model_validator
 
 from ape.scaffolds.config import BaseScaffoldConfig
 
@@ -28,9 +28,56 @@ class CodexConfig(BaseScaffoldConfig):
     use_native_tools: bool = False  # Whether to use our native MCP tools (file_system, bash_execute); if False, use Codex builtin tools instead
 
     #: The model name Codex is told, which selects its own per-model prompt and tool behaviour
-    #: from its catalog. Unset: `llm_config.model_name` in OpenAI's spelling (`gpt_5.2` ->
-    #: `gpt-5.2`). The relay calls `llm_config`'s model whatever this says.
+    #: from its catalog. On the relay route, unset defaults to `llm_config.model_name` in OpenAI's
+    #: spelling (`gpt_5.2` -> `gpt-5.2`) while the relay calls `llm_config`'s model. On the
+    #: subscription route (`llm_config.model_name is None`), this names the model Codex runs on its
+    #: own ChatGPT login and is required.
     codex_model: Optional[str] = None
+
+    # --- the subscription route ------------------------------------------------------------
+    #
+    # With `llm_config.model_name: null` no relay starts, and `codex exec` reaches OpenAI on its
+    # own ChatGPT subscription login (`--ignore-user-config --ignore-rules` plus explicit `-c`
+    # overrides). These fields pin what that session is; on the relay route `reasoning_effort`
+    # stays unset because `llm_config.reasoning_effort` owns reasoning there.
+
+    #: Codex's `model_reasoning_effort` on the subscription route. Refused on the relay route.
+    reasoning_effort: Optional[Literal["low", "medium", "high", "xhigh", "max"]] = None
+
+    #: Optional pinned `codex-cli` version (e.g. `"0.172.0"`). When set on the subscription route,
+    #: checked against `session_meta.cli_version` so an upgraded CLI cannot slip into a study.
+    cli_version: Optional[str] = None
+
+    @property
+    def subscription_route(self) -> bool:
+        """Whether this session runs a Codex model on the CLI's own ChatGPT login, with no relay."""
+        return self.llm_config.model_name is None and self.codex_model is not None
+
+    @model_validator(mode="after")
+    def _validate_codex_route(self) -> "CodexConfig":
+        """Refuse ambiguous route configurations on either the relay or subscription route."""
+        if self.llm_config.model_name is not None:
+            if self.reasoning_effort is not None:
+                raise ValueError(
+                    "reasoning_effort is Codex's on the subscription route; on the relay route "
+                    "the backend's reasoning is set in llm_config")
+            return self
+        if self.codex_model is None and self.reasoning_effort is None:
+            # Bare default CodexConfig() before a model is configured (e.g. CLI/config tests);
+            # batch execution still refuses running with neither llm_config.model_name nor codex_model.
+            return self
+        problems = []
+        if not self.codex_model or not self.codex_model.strip() or any(ch.isspace() for ch in self.codex_model):
+            problems.append("codex_model must be a non-empty model slug (e.g. 'gpt-6.2-sol')")
+        if self.reasoning_effort is None:
+            problems.append("reasoning_effort is unset, so user config or the CLI default would decide it")
+        if self.relayed_builtin_tools is not None:
+            problems.append("relayed_builtin_tools only applies to the relay route; disable unwanted "
+                            "capabilities via disabled_features instead")
+        if problems:
+            raise ValueError("Codex subscription route (llm_config.model_name is None), but: "
+                             + "; ".join(problems))
+        return self
 
     #: Codex features switched off (`[features]` in the attempt's config.toml). A review sets
     #: `shell_tool` and `unified_exec`, which leaves Codex no shell, plus the browser, computer-use,

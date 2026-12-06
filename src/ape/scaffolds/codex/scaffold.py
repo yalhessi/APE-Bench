@@ -13,7 +13,7 @@ import tempfile
 import traceback
 import warnings
 from pathlib import Path
-from typing import Optional, TYPE_CHECKING, Dict
+from typing import Any, Mapping, Optional, TYPE_CHECKING, Dict, List
 
 from ape.cli.task_session import is_internal_cli_task, merge_task_prompt
 from ape.scaffolds.base import BaseScaffold
@@ -92,22 +92,35 @@ class CodexScaffold(BaseScaffold):
         await self._configure_codex_toml(mcp_url)
 
     async def _configure_codex_toml(self, mcp_url: str) -> None:
-        """Write the attempt's `workspaces/.codex/config.toml` (and model catalog), which the CLI
-        reads with `CODEX_HOME` pointed there. A failure raises: without this file the CLI would
-        not reach the relay."""
+        """Configure Codex for the attempt: on the relay route write `workspaces/.codex/config.toml`;
+        on the subscription route resolve the clean ChatGPT-login `CODEX_HOME` and pass every setting
+        via `--ignore-user-config` + `-c` overrides so user `config.toml` never leaks into the run."""
         import tomli_w
 
         config = self.task.config
-        if config.llm_config.model_name is None:
-            raise RuntimeError("Codex scaffold requires llm_config.model_name: it runs through the relay")
-        relay = self.conversation_manager._relay_session
-        if relay is None:
-            raise RuntimeError("Relay session not initialized")
         codex_home = self.task.workspaces_dir / ".codex"
         codex_home.mkdir(parents=True, exist_ok=True)
         model = codex_model_name(config)
         catalog = (await write_model_catalog(codex_home, model, self.logger)
                    if config.list_mcp_tools_upfront else None)
+
+        if config.subscription_route:
+            sub_home = resolve_subscription_codex_home(os.environ)
+            settings = codex_subscription_config(config, model, mcp_url, catalog)
+            (codex_home / "effective_config.toml").write_bytes(tomli_w.dumps(settings).encode())
+            overrides = toml_cli_overrides(settings)
+            self.conversation_manager.configure_subscription(sub_home, overrides)
+            self.logger.info(
+                f"[CodexScaffold] subscription route: model {model} (effort={config.reasoning_effort}), "
+                f"CODEX_HOME {sub_home}, MCP core @ {mcp_url}, disabled features {config.disabled_features}, "
+                f"catalog {'upfront MCP tools' if catalog else 'bundled'}")
+            return
+
+        if config.llm_config.model_name is None:
+            raise RuntimeError("Codex scaffold requires llm_config.model_name (relay route) or codex_model (subscription route)")
+        relay = self.conversation_manager._relay_session
+        if relay is None:
+            raise RuntimeError("Relay session not initialized")
         settings = codex_config(config, model, relay.base_url, mcp_url, catalog)
         (codex_home / "config.toml").write_bytes(tomli_w.dumps(settings).encode())
         self.logger.info(
@@ -336,6 +349,33 @@ class CodexScaffold(BaseScaffold):
         await self.conversation_manager.request_stop()
         self.logger.info("[CodexScaffold] Interrupt signal sent")
 
+    def _write_session_record(self) -> None:
+        """On the subscription route, record what Codex reported about the session and archive its rollout."""
+        cm = self.conversation_manager
+        rollout_copy = None
+        if cm.rollout_path is not None and cm.rollout_path.is_file():
+            dest = self.task.attempt_path / f"codex_rollout__{cm.thread_id or 'unknown'}.jsonl"
+            if dest.exists():
+                dest.unlink()
+            try:
+                dest.hardlink_to(cm.rollout_path)
+            except OSError:
+                shutil.copy2(cm.rollout_path, dest)
+            rollout_copy = dest.name
+        record = {
+            "codex_model": self.task.config.codex_model,
+            "reasoning_effort": self.task.config.reasoning_effort,
+            "cli_version": self.task.config.cli_version,
+            "thread_id": cm.thread_id,
+            "rollout_file": rollout_copy,
+            "usage": cm.get_token_usage().model_dump(),
+            "turns": cm.get_current_turns(),
+            **cm.session_record,
+        }
+        (self.task.attempt_path / "codex_session.json").write_text(
+            json.dumps(record, indent=2, default=str), encoding="utf-8"
+        )
+
     async def _cleanup_components(self) -> None:
         """Cleanup components"""
         # The audit first, so every attempt carries one whatever happens after.
@@ -349,6 +389,11 @@ class CodexScaffold(BaseScaffold):
                     f"{report['by_kind']}")
             except Exception:
                 self.logger.error(f"containment audit failed:\n{traceback.format_exc()}")
+            if self.conversation_manager and self.task.config.subscription_route:
+                try:
+                    self._write_session_record()
+                except Exception:
+                    self.logger.error(f"session record failed:\n{traceback.format_exc()}")
 
         # 1. Cleanup conversation
         if self.conversation_manager:
@@ -401,9 +446,9 @@ class CodexScaffold(BaseScaffold):
         }
 
 
-#: Event items that show the CLI acting outside APE's tools. With the shell, edits and the web
-#: disabled none should appear; one that does is a leak, whatever it did.
-_OUTSIDE_APE = frozenset({"command_execution", "file_change", "web_search"})
+#: Event items that show the CLI acting outside APE's tools. With the shell, edits, subagents and
+#: the web disabled none should appear; one that does is a leak, whatever it did.
+_OUTSIDE_APE = frozenset({"command_execution", "file_change", "web_search", "collab_tool_call"})
 
 
 def audit_events(events: Path, config) -> dict:
@@ -475,6 +520,91 @@ def codex_config(config, model: str, relay_base_url: str, mcp_url: str,
     if catalog is not None:
         settings["model_catalog_json"] = str(catalog)
     return settings
+
+
+def codex_subscription_config(config, model: str, mcp_url: str,
+                              catalog: Optional[Path]) -> dict:
+    """The attempt's settings on the subscription route: Codex's built-in OpenAI provider (no relay),
+    explicit model and reasoning effort, pre-approved MCP `core` server, disabled features, and
+    bounded connection retries so network failures fail fast instead of hanging."""
+    features = {name: False for name in config.disabled_features}
+    features["unbounded_connection_retries"] = False
+    settings: Dict[str, Any] = {
+        "model": model,
+        "model_reasoning_effort": config.reasoning_effort,
+        "approval_policy": config.approval_policy,
+        "sandbox_mode": config.sandbox_mode,
+        "web_search": "live" if config.web_search else "disabled",
+        "project_doc_max_bytes": 0,
+        "features": features,
+        "mcp_servers": {"core": {"url": mcp_url, "enabled": True,
+                                 "default_tools_approval_mode": "approve",
+                                 "startup_timeout_sec": 3600, "tool_timeout_sec": 3600}},
+    }
+    if config.sandbox_mode == "workspace-write":
+        settings["sandbox_workspace_write"] = {"network_access": config.network_access}
+    if catalog is not None:
+        settings["model_catalog_json"] = str(catalog)
+    return settings
+
+
+def toml_cli_overrides(settings: Mapping[str, Any], prefix: str = "") -> List[str]:
+    """Flatten a nested TOML-compatible settings dict into `dotted.key=toml_literal` strings
+    for `codex exec --ignore-user-config -c ...`."""
+    import tomli_w
+
+    overrides: List[str] = []
+    for key, value in settings.items():
+        dotted = f"{prefix}.{key}" if prefix else str(key)
+        if isinstance(value, Mapping):
+            overrides.extend(toml_cli_overrides(value, dotted))
+        elif value is not None:
+            rendered = tomli_w.dumps({"v": value}).strip()
+            _, _, literal = rendered.partition("= ")
+            overrides.append(f"{dotted}={literal}")
+    return overrides
+
+
+def resolve_subscription_codex_home(env: Optional[Mapping[str, str]] = None) -> Path:
+    """Resolve and validate the ChatGPT-logged-in `CODEX_HOME` for the subscription route.
+
+    Refuses inherited OpenAI API credentials (so the run can never bill an API key) and refuses
+    a `CODEX_HOME` containing `AGENTS.md` or user `skills/` (which Codex loads even under
+    `--ignore-user-config`). Never reads or copies auth credentials.
+    """
+    from .conversation import SUBSCRIPTION_REFUSED_ENV
+
+    env_map = os.environ if env is None else env
+    routed = sorted(key for key in SUBSCRIPTION_REFUSED_ENV if env_map.get(key))
+    if routed:
+        raise RuntimeError(
+            f"Codex subscription route refuses inherited {routed}: the CLI would bill an API key "
+            "or reach another endpoint instead of the ChatGPT login. Unset them for the run."
+        )
+    raw = env_map.get("APE_CODEX_HOME") or env_map.get("CODEX_HOME")
+    codex_home = Path(raw).expanduser() if raw else Path.home() / ".codex"
+    if not codex_home.is_dir():
+        raise RuntimeError(
+            f"Codex subscription CODEX_HOME {codex_home} does not exist. Sign in first with "
+            "`codex login` (or set APE_CODEX_HOME to a clean logged-in Codex home)."
+        )
+    leaks = []
+    for name in ("AGENTS.md", "AGENTS.override.md"):
+        if (codex_home / name).exists():
+            leaks.append(name)
+    skills_dir = codex_home / "skills"
+    if skills_dir.is_dir():
+        user_skills = sorted(p.name for p in skills_dir.iterdir() if p.name != ".system")
+        if user_skills:
+            leaks.append(f"skills/{user_skills}")
+    if leaks:
+        raise RuntimeError(
+            f"Codex subscription CODEX_HOME {codex_home} contains {', '.join(leaks)}, which "
+            "Codex loads into prompts even with --ignore-user-config. Create a clean Codex home "
+            "with `CODEX_HOME=~/.config/ape/codex_home codex login` and export "
+            "`APE_CODEX_HOME=~/.config/ape/codex_home`."
+        )
+    return codex_home.resolve()
 
 
 async def write_model_catalog(codex_home: Path, model: str, logger) -> Optional[Path]:
