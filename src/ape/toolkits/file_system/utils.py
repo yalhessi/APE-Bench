@@ -373,6 +373,91 @@ def format_omission_marker(omission_marker: str, omitted_count: Optional[int] = 
     return f"       {omission_marker}"
 
 
+_GLOB_CHARS = ("*", "?", "[")
+
+
+def _has_glob_wildcard(text: str) -> bool:
+    return any(ch in text for ch in _GLOB_CHARS)
+
+
+def _overlay_roots(ws_entry: Path) -> List[Path]:
+    """Resolved root for a provisioned workspace entry plus any read-only base overlay roots.
+
+    A review workspace (`target` or `reference/<name>`) can itself be a symlink to a shared
+    reviewed workspace, and may contain top-level directory symlinks (e.g. `.lake -> base/.lake`)
+    into its base checkout. Matching the symlink name to its target directory name admits the
+    base checkout root without opening arbitrary file or renamed-directory symlinks.
+    """
+    home = ws_entry.resolve()
+    roots: List[Path] = [home]
+    if home.is_dir():
+        try:
+            for child in home.iterdir():
+                if not child.is_symlink():
+                    continue
+                try:
+                    target = child.resolve()
+                except OSError:
+                    continue
+                if target.is_dir() and target.name == child.name:
+                    base_root = target.parent
+                    if base_root not in roots:
+                        roots.append(base_root)
+        except OSError:
+            pass
+    return roots
+
+
+def _allowed_roots_for_workspace_entry(entry: Path) -> List[Path]:
+    """Resolved containment roots for one direct child of `base_workspace`."""
+    if not entry.is_dir():
+        return []
+    name = entry.name
+    if name == "scratch":
+        return [entry.resolve()]
+    if name == "reference":
+        roots: List[Path] = [entry.resolve()]
+        try:
+            for child in entry.iterdir():
+                if child.is_dir():
+                    for root in _overlay_roots(child):
+                        if root not in roots:
+                            roots.append(root)
+        except OSError:
+            pass
+        return roots
+    return _overlay_roots(entry)
+
+
+def _allowed_search_roots(path_input: Path, base_workspace: Path) -> List[Path]:
+    """Containment roots allowed for `path_input` under `base_workspace`."""
+    parts = path_input.parts
+    if parts and not _has_glob_wildcard(parts[0]):
+        top_entry = base_workspace / parts[0]
+        if top_entry.is_dir():
+            return _allowed_roots_for_workspace_entry(top_entry)
+        return [base_workspace.resolve()]
+
+    roots: List[Path] = [base_workspace.resolve()]
+    if base_workspace.is_dir():
+        try:
+            for child in base_workspace.iterdir():
+                for root in _allowed_roots_for_workspace_entry(child):
+                    if root not in roots:
+                        roots.append(root)
+        except OSError:
+            pass
+    return roots
+
+
+def _is_within_allowed_roots(candidate: Path, allowed_roots: List[Path]) -> bool:
+    try:
+        resolved = candidate.resolve()
+    except OSError:
+        return False
+    return any(resolved.is_relative_to(root) for root in allowed_roots)
+
+
 def resolve_search_paths(path_input: Path, base_workspace: Path, recursive: bool,
                         logger: Optional['logging.LoggerAdapter'] = None) -> List[Path]:
     """
@@ -388,38 +473,43 @@ def resolve_search_paths(path_input: Path, base_workspace: Path, recursive: bool
         List of file paths to search
     """
     try:
+        if path_input.is_absolute():
+            raise ValueError(f"Expected relative path, got absolute path: {path_input}")
+        if ".." in path_input.parts:
+            raise ValueError(f"Parent directory references (..) are not allowed: {path_input}")
+
+        allowed_roots = _allowed_search_roots(path_input, base_workspace)
         path_pattern = str(path_input)
         
         # Check if contains wildcard
-        if '*' in path_pattern or '?' in path_pattern or '[' in path_pattern:
+        if _has_glob_wildcard(path_pattern):
             # Use glob pattern search
             glob_pattern = str(base_workspace / path_pattern)
             
             files_to_search = []
             for match in glob.glob(glob_pattern, recursive=True):
                 match_path = Path(match)
-                if match_path.is_file():
+                if match_path.is_file() and _is_within_allowed_roots(match_path, allowed_roots):
                     files_to_search.append(match_path)
             return files_to_search
         
         # Non-wildcard path: resolve single file or directory
-        if path_input.is_absolute():
-            raise ValueError(f"Expected relative path, got absolute path: {path_input}")
-        
         resolved_path = base_workspace / path_input
         
         files_to_search = []
         
         if resolved_path.exists():
             if resolved_path.is_file():
-                # Single file
-                files_to_search.append(resolved_path)
+                if _is_within_allowed_roots(resolved_path, allowed_roots):
+                    files_to_search.append(resolved_path)
             elif resolved_path.is_dir():
-                files_to_search.extend(walk_workspace_files(resolved_path, recursive))
+                for candidate in walk_workspace_files(resolved_path, recursive):
+                    if _is_within_allowed_roots(candidate, allowed_roots):
+                        files_to_search.append(candidate)
         
         return files_to_search
         
-    except Exception as e:
+    except Exception:
         if logger:
             logger.error(f"Error resolving search paths for '{path_input}': {traceback.format_exc()}")
         return []

@@ -25,7 +25,7 @@ from ape.scaffolds.skills import (
 from ape.toolkits.mcp_manager import MCPManager
 from ape.utils.project import PROJECT_ROOT
 from .config import CodexConfig
-from .conversation import CodexConversationManager
+from .conversation import CodexConversationManager, refuse_subscription_api_env
 
 if TYPE_CHECKING:
     from ape.llm_clients.models import TokenUsage
@@ -136,19 +136,26 @@ class CodexScaffold(BaseScaffold):
         """
         from ape.scaffolds.prompts import build_system_prompt, with_task_system_prompt
 
+        use_relative = self.task.config.uses_relative_workspace_paths
         system_prompt = await build_system_prompt(
             scratch_workspace=self.task.scratch_workspace,
             target_workspace=self.task.target_workspace,
             reference_workspaces=self.task.reference_workspaces,
-            use_absolute_paths=True,
+            use_absolute_paths=not use_relative,
             batch_preamble=self.task.config.batch_preamble,
             workspace_environment=self.task.config.workspace_environment,
             logger=self.logger
         )
-        system_prompt += (
-            f"\n\nIMPORTANT: Your current working directory is `{cwd}`. "
-            f"Use absolute paths like `{cwd}/scratch/`, `{cwd}/target/`. Never use relative paths.\n"
-        )
+        if use_relative:
+            system_prompt += (
+                "\n\nIMPORTANT: Use workspace-relative paths like `scratch/`, `target/` "
+                "(not absolute filesystem paths) when calling file tools.\n"
+            )
+        else:
+            system_prompt += (
+                f"\n\nIMPORTANT: Your current working directory is `{cwd}`. "
+                f"Use absolute paths like `{cwd}/scratch/`, `{cwd}/target/`. Never use relative paths.\n"
+            )
         # About shell commands, so only where Codex has a shell: a review condition disables it.
         if "shell_tool" not in self.task.config.disabled_features:
             system_prompt += (
@@ -230,7 +237,12 @@ class CodexScaffold(BaseScaffold):
             os.environ.get("CODEX_HOME", str(Path.home() / ".codex"))
         ).expanduser()
         if user_codex_home.is_dir():
-            shutil.copytree(user_codex_home, overlay_codex_home, dirs_exist_ok=True)
+            shutil.copytree(
+                user_codex_home,
+                overlay_codex_home,
+                dirs_exist_ok=True,
+                ignore=shutil.ignore_patterns("auth.json", "auth*", "*.sqlite*", "sessions"),
+            )
 
         generated_codex_home = self.task.workspaces_dir / ".codex"
         if generated_codex_home.is_dir():
@@ -268,6 +280,11 @@ class CodexScaffold(BaseScaffold):
         - -m, --model <MODEL>: Model selection (but we use TOML config instead)
         - Positional [PROMPT]: Initial prompt
         """
+        if self.task.config.subscription_route:
+            raise RuntimeError(
+                "Codex subscription route is batch-only and is not supported in interactive CLI mode."
+            )
+
         if shutil.which("codex") is None:
             self.logger.error("Error: 'codex' CLI not found. Please install: npm install -g @openai/codex")
             return
@@ -350,17 +367,14 @@ class CodexScaffold(BaseScaffold):
         self.logger.info("[CodexScaffold] Interrupt signal sent")
 
     def _write_session_record(self) -> None:
-        """On the subscription route, record what Codex reported about the session and archive its rollout."""
+        """On the subscription route, record what Codex reported about the session and archive
+        the exact final verified rollout bytes atomically."""
         cm = self.conversation_manager
         rollout_copy = None
-        if cm.rollout_path is not None and cm.rollout_path.is_file():
+        rollout_bytes = cm.rollout_bytes
+        if rollout_bytes is not None:
             dest = self.task.attempt_path / f"codex_rollout__{cm.thread_id or 'unknown'}.jsonl"
-            if dest.exists():
-                dest.unlink()
-            try:
-                dest.hardlink_to(cm.rollout_path)
-            except OSError:
-                shutil.copy2(cm.rollout_path, dest)
+            _atomic_write_bytes(dest, rollout_bytes)
             rollout_copy = dest.name
         record = {
             "codex_model": self.task.config.codex_model,
@@ -368,12 +382,14 @@ class CodexScaffold(BaseScaffold):
             "cli_version": self.task.config.cli_version,
             "thread_id": cm.thread_id,
             "rollout_file": rollout_copy,
+            "rollout_sha256": cm.rollout_sha256,
             "usage": cm.get_token_usage().model_dump(),
             "turns": cm.get_current_turns(),
             **cm.session_record,
         }
-        (self.task.attempt_path / "codex_session.json").write_text(
-            json.dumps(record, indent=2, default=str), encoding="utf-8"
+        _atomic_write_bytes(
+            self.task.attempt_path / "codex_session.json",
+            json.dumps(record, indent=2, default=str).encode("utf-8"),
         )
 
     async def _cleanup_components(self) -> None:
@@ -391,7 +407,7 @@ class CodexScaffold(BaseScaffold):
                 self.logger.error(f"containment audit failed:\n{traceback.format_exc()}")
             if self.conversation_manager and self.task.config.subscription_route:
                 try:
-                    self._write_session_record()
+                    await asyncio.to_thread(self._write_session_record)
                 except Exception:
                     self.logger.error(f"session record failed:\n{traceback.format_exc()}")
 
@@ -490,6 +506,24 @@ def codex_model_name(config) -> str:
     return config.codex_model or config.llm_config.model_name.replace("_", "-")
 
 
+def _atomic_write_bytes(path: Path, data: bytes) -> None:
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    tmp.write_bytes(data)
+    os.replace(tmp, path)
+
+
+def _mcp_core_config(mcp_url: str) -> Dict[str, Any]:
+    """Settings for APE's `core` MCP server, shared by relay and subscription routes."""
+    return {
+        "url": mcp_url,
+        "enabled": True,
+        "required": True,
+        "default_tools_approval_mode": "approve",
+        "startup_timeout_sec": 3600,
+        "tool_timeout_sec": 3600,
+    }
+
+
 def codex_config(config, model: str, relay_base_url: str, mcp_url: str,
                  catalog: Optional[Path]) -> dict:
     """The attempt's config.toml as a dict: the relay as the only provider, the MCP server as
@@ -509,9 +543,7 @@ def codex_config(config, model: str, relay_base_url: str, mcp_url: str,
         "project_doc_max_bytes": 0,
         "model_providers": {"relay": {"name": "relay", "base_url": relay_base_url,
                                       "wire_api": "responses"}},
-        "mcp_servers": {"core": {"url": mcp_url, "enabled": True,
-                                 "default_tools_approval_mode": "approve",
-                                 "startup_timeout_sec": 3600, "tool_timeout_sec": 3600}},
+        "mcp_servers": {"core": _mcp_core_config(mcp_url)},
     }
     if config.disabled_features:
         settings["features"] = {name: False for name in config.disabled_features}
@@ -525,21 +557,20 @@ def codex_config(config, model: str, relay_base_url: str, mcp_url: str,
 def codex_subscription_config(config, model: str, mcp_url: str,
                               catalog: Optional[Path]) -> dict:
     """The attempt's settings on the subscription route: Codex's built-in OpenAI provider (no relay),
-    explicit model and reasoning effort, pre-approved MCP `core` server, disabled features, and
-    bounded connection retries so network failures fail fast instead of hanging."""
+    forced ChatGPT login, explicit model and reasoning effort, required pre-approved MCP `core`
+    server, disabled features, and bounded connection retries so network failures fail fast."""
     features = {name: False for name in config.disabled_features}
     features["unbounded_connection_retries"] = False
     settings: Dict[str, Any] = {
         "model": model,
         "model_reasoning_effort": config.reasoning_effort,
+        "forced_login_method": "chatgpt",
         "approval_policy": config.approval_policy,
         "sandbox_mode": config.sandbox_mode,
         "web_search": "live" if config.web_search else "disabled",
         "project_doc_max_bytes": 0,
         "features": features,
-        "mcp_servers": {"core": {"url": mcp_url, "enabled": True,
-                                 "default_tools_approval_mode": "approve",
-                                 "startup_timeout_sec": 3600, "tool_timeout_sec": 3600}},
+        "mcp_servers": {"core": _mcp_core_config(mcp_url)},
     }
     if config.sandbox_mode == "workspace-write":
         settings["sandbox_workspace_write"] = {"network_access": config.network_access}
@@ -572,15 +603,8 @@ def resolve_subscription_codex_home(env: Optional[Mapping[str, str]] = None) -> 
     a `CODEX_HOME` containing `AGENTS.md` or user `skills/` (which Codex loads even under
     `--ignore-user-config`). Never reads or copies auth credentials.
     """
-    from .conversation import SUBSCRIPTION_REFUSED_ENV
-
     env_map = os.environ if env is None else env
-    routed = sorted(key for key in SUBSCRIPTION_REFUSED_ENV if env_map.get(key))
-    if routed:
-        raise RuntimeError(
-            f"Codex subscription route refuses inherited {routed}: the CLI would bill an API key "
-            "or reach another endpoint instead of the ChatGPT login. Unset them for the run."
-        )
+    refuse_subscription_api_env(env_map)
     raw = env_map.get("APE_CODEX_HOME") or env_map.get("CODEX_HOME")
     codex_home = Path(raw).expanduser() if raw else Path.home() / ".codex"
     if not codex_home.is_dir():

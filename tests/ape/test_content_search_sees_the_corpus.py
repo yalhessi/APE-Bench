@@ -322,3 +322,80 @@ def test_a_write_invalidates_the_cached_walk(searcher):
         content_pattern="brand_new_lemma", search_path=Path("target/Mathlib")))
     assert after["files_with_matches"] == 1, "a search after a write must see the new file"
     assert after["files_available"] == before["files_available"] + 1
+
+
+# ---------------------------------------------------------------------------------------
+# Path containment in resolve_search_paths: absolute globs, parent traversal, and symlink
+# escapes must be blocked, while symlinked target workspaces stay searchable.
+
+
+def test_symlinked_target_workspace_glob_search_works(tmp_path):
+    reviewed = tmp_path / "reviewed_ws"
+    reviewed.mkdir()
+    (reviewed / "Alpha.lean").write_text("theorem alpha : True := trivial\n")
+    (reviewed / "Sub").mkdir()
+    (reviewed / "Sub" / "Beta.lean").write_text("theorem beta : True := trivial\n")
+
+    ws = tmp_path / "ws"
+    (ws / "scratch").mkdir(parents=True)
+    (ws / "scratch" / "Note.lean").write_text("theorem note : True := trivial\n")
+    (ws / "target").symlink_to(reviewed)
+
+    top_glob = resolve_search_paths(Path("target/*.lean"), ws, True, None)
+    assert [p.name for p in top_glob] == ["Alpha.lean"]
+
+    rec_glob = resolve_search_paths(Path("target/**/*.lean"), ws, True, None)
+    assert sorted(p.name for p in rec_glob) == ["Alpha.lean", "Beta.lean"]
+
+    cross_glob = resolve_search_paths(Path("*/*.lean"), ws, True, None)
+    assert sorted(p.name for p in cross_glob) == ["Alpha.lean", "Note.lean"]
+
+
+def test_resolve_search_paths_blocks_absolute_and_traversal_globs(tmp_path):
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "secret.lean").write_text("secret = 1\n")
+
+    ws = tmp_path / "ws"
+    (ws / "target").mkdir(parents=True)
+    (ws / "scratch").mkdir(parents=True)
+    (ws / "target" / "Ok.lean").write_text("ok = 1\n")
+
+    assert resolve_search_paths(Path(str(outside / "*.lean")), ws, True, None) == []
+    assert resolve_search_paths(Path(str(outside / "secret.lean")), ws, True, None) == []
+    assert resolve_search_paths(Path("../*.lean"), ws, True, None) == []
+    assert resolve_search_paths(Path("../outside/*.lean"), ws, True, None) == []
+    assert resolve_search_paths(Path("target/../../outside/*.lean"), ws, True, None) == []
+    assert resolve_search_paths(Path("target/../../outside/secret.lean"), ws, True, None) == []
+
+
+def test_resolve_search_paths_blocks_symlink_escapes_in_glob_and_walk(tmp_path):
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "secret.lean").write_text("secret = 1\n")
+
+    reviewed = tmp_path / "reviewed_ws"
+    reviewed.mkdir()
+    (reviewed / "Legit.lean").write_text("legit = 1\n")
+    (reviewed / "escape.lean").symlink_to(outside / "secret.lean")
+    (reviewed / "escape_dir").symlink_to(outside)
+
+    ws = tmp_path / "ws"
+    (ws / "scratch").mkdir(parents=True)
+    (ws / "scratch" / "Mine.lean").write_text("mine = 1\n")
+    (ws / "scratch" / "escape.lean").symlink_to(outside / "secret.lean")
+    (ws / "scratch" / "escape_dir").symlink_to(outside)
+    (ws / "target").symlink_to(reviewed)
+
+    assert [p.name for p in resolve_search_paths(Path("scratch/*.lean"), ws, True, None)] == ["Mine.lean"]
+    assert [p.name for p in resolve_search_paths(Path("scratch/**/*.lean"), ws, True, None)] == ["Mine.lean"]
+    assert [p.name for p in resolve_search_paths(Path("scratch"), ws, True, None)] == ["Mine.lean"]
+    assert resolve_search_paths(Path("scratch/escape.lean"), ws, True, None) == []
+
+    assert [p.name for p in resolve_search_paths(Path("target/*.lean"), ws, True, None)] == ["Legit.lean"]
+    assert [p.name for p in resolve_search_paths(Path("target"), ws, True, None)] == ["Legit.lean"]
+    assert resolve_search_paths(Path("target/escape.lean"), ws, True, None) == []
+    assert resolve_search_paths(Path("target/escape_dir"), ws, True, None) == []
+
+    assert sorted(p.name for p in resolve_search_paths(Path("*/*.lean"), ws, True, None)) == [
+        "Legit.lean", "Mine.lean"]
