@@ -399,3 +399,75 @@ def test_resolve_search_paths_blocks_symlink_escapes_in_glob_and_walk(tmp_path):
 
     assert sorted(p.name for p in resolve_search_paths(Path("*/*.lean"), ws, True, None)) == [
         "Legit.lean", "Mine.lean"]
+
+
+def test_same_name_dir_symlink_does_not_authorize_parent_and_blocks_provider_escapes(tmp_path):
+    """A same-basename directory symlink inside a workspace must NEVER authorize its `.parent`,
+    and FileSystemProvider (`file_read`, `file_write`, `file_search`, `content_search`) must
+    support symlinked `target` while blocking symlink escapes."""
+    import types
+
+    from ape.scaffolds.config import BaseScaffoldConfig
+    from ape.toolkits.file_system.core import FileSystemProvider
+
+    outside = tmp_path / "outside"
+    (outside / "sub").mkdir(parents=True)
+    (outside / "gold.json").write_text('{"gold": "secret"}\n')
+    (outside / "sub" / "other.lean").write_text("theorem leak : True := trivial\n")
+
+    reviewed = tmp_path / "reviewed_ws"
+    (reviewed / "SubDir").mkdir(parents=True)
+    (reviewed / "Alpha.lean").write_text("theorem alpha : True := trivial\n")
+    (reviewed / "SubDir" / "Beta.lean").write_text("theorem beta : True := trivial\n")
+    (reviewed / "internal_link.lean").symlink_to(reviewed / "Alpha.lean")
+    # Same-name dir symlink (`sub` -> `outside/sub`) and sibling file symlink to `outside/gold.json`.
+    (reviewed / "sub").symlink_to(outside / "sub")
+    (reviewed / "gold_link.json").symlink_to(outside / "gold.json")
+
+    ws = tmp_path / "ws"
+    (ws / "scratch").mkdir(parents=True)
+    (ws / "scratch" / "Note.lean").write_text("theorem note : True := trivial\n")
+    (ws / "scratch" / "gold_link.json").symlink_to(outside / "gold.json")
+    (ws / "target").symlink_to(reviewed)
+
+    provider = FileSystemProvider(
+        task=types.SimpleNamespace(workspaces_dir=ws),
+        config=BaseScaffoldConfig(scaffold_type="ape_agent"),
+    )
+
+    # file_search works on symlinked `target` and returns workspace-relative paths, skipping escapes.
+    found = asyncio.run(provider.file_search(pattern="*.lean", directory_path=Path("target")))
+    assert found["success"] is True
+    assert sorted(r["path"] for r in found["results"]) == [
+        "target/Alpha.lean",
+        "target/SubDir/Beta.lean",
+        "target/internal_link.lean",
+    ]
+    found_json = asyncio.run(provider.file_search(pattern="*.json", directory_path=Path("target")))
+    assert found_json["success"] is True and found_json["results"] == []
+
+    # file_read works on symlinked target & internal symlinks, but rejects escapes.
+    ok_read = asyncio.run(provider.file_read(Path("target/Alpha.lean"), omit_details=False))
+    assert ok_read["success"] is True and "alpha" in ok_read["content"]
+    ok_internal = asyncio.run(provider.file_read(Path("target/internal_link.lean"), omit_details=False))
+    assert ok_internal["success"] is True and "alpha" in ok_internal["content"]
+
+    for escape in (
+        Path("target/gold_link.json"),
+        Path("target/sub/other.lean"),
+        Path("scratch/gold_link.json"),
+    ):
+        bad_read = asyncio.run(provider.file_read(escape, omit_details=False))
+        assert bad_read["success"] is False, f"{escape} should be rejected: {bad_read}"
+        assert "containment" in bad_read["error"]
+
+    # file_write rejects symlink escapes.
+    bad_write = asyncio.run(provider.file_write(Path("scratch/gold_link.json"), "pwn", execute=False))
+    assert bad_write["success"] is False
+    assert (outside / "gold.json").read_text() == '{"gold": "secret"}\n'
+
+    # content_search never reaches escaped targets even via same-name dir symlink.
+    search_gold = asyncio.run(provider.content_search(content_pattern="secret", search_path=Path("target")))
+    assert search_gold["success"] is True and search_gold["results"] == []
+    search_sub = asyncio.run(provider.content_search(content_pattern="leak", search_path=Path("target/sub")))
+    assert search_sub["success"] is False and search_sub["outcome"] == "invalid_request"
