@@ -71,8 +71,12 @@ infrastructure need an independent opposite-vendor review on both Standards and 
 
 ## Working in this checkout
 
-- Work on `develop` or a topic worktree based on it; worktrees share data stores and the Python
-  environment ([checkout and run procedures](docs/guides/checkout-and-runs.md)).
+- Active branches: work on `ape-review` (this main checkout, or a topic worktree based on it) for
+  the review tool, configs, and studies; work on `ape-framework` (`.claude/worktrees/ape-framework`)
+  for `src/ape/` engine and scaffold changes, then merge into `ape-review`. `develop` is frozen as
+  a read-only historical lab notebook (ADR 0004, parked in `.claude/worktrees/develop-legacy`).
+  Worktrees share data stores and the Python environment
+  ([checkout and run procedures](docs/guides/checkout-and-runs.md)).
 - Tests: `PYTHONPATH=$PWD/src:$PWD ape/bin/python -m pytest tests/`. Lint: `ruff check src/ape_review tests/ape_review`.
 - Small logical commits with explicit paths. Enable the shared hook once per clone with
   `git config core.hooksPath .githooks`: it keeps `src/` and `results/` in separate commits,
