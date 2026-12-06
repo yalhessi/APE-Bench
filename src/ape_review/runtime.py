@@ -250,7 +250,7 @@ class ReviewWorkspaceTask(BaseLeanTask):
     async def create_user_prompt(self) -> str:
         link = Path(self.target_workspace.path)
         where = (link.relative_to(self.workspaces_dir).as_posix()
-                 if self.config.scaffold_type == "ape_agent" else str(link))
+                 if self.config.uses_relative_workspace_paths else str(link))
         return (f"{self.data.prompt}\n\nThe pull request's reviewed head is checked out read-only "
                 f"at `{where}`. When you are done, call `{self.submit_tool}` with your answer.")
 
@@ -636,7 +636,7 @@ CLAUDE_CODE_REFUSED = ("Bash", "BashOutput", "KillShell", "WebFetch", "WebSearch
 CODEX_DISABLED_FEATURES = (
     "shell_tool", "unified_exec", "browser_use", "computer_use", "image_generation",
     "apps", "plugins", "multi_agent", "memories", "hooks", "view_image", "skill_search",
-    "sleep_tool",
+    "sleep_tool", "goals",
 )
 #: The one write a packet step needs: its answer file in its own scratch folder. Containment
 #: (`ape.scaffolds.claude_code.containment`) keeps any write inside `scratch/`.
@@ -717,18 +717,19 @@ def scaffold_config(model: ModelConfig, scaffold: ScaffoldConfig):
             # On the relay route effort stays unset (refused there): the backend's reasoning is llm_config's.
             fields.update(claude_model=model.model_name, effort=model.reasoning_effort)
     elif scaffold.scaffold_type == "codex":
-        fields.update(
-            sandbox_mode=scaffold.sandbox_mode or "read-only",
-            web_search=False,
-            network_access=False,
-            use_native_tools=True,
-            disabled_features=list(CODEX_DISABLED_FEATURES),
-            cli_version=scaffold.cli_version,
-        )
         if subscription:
-            fields.update(codex_model=model.model_name, reasoning_effort=model.reasoning_effort)
-        else:
-            fields["relayed_builtin_tools"] = ["update_plan"]
+            fields.update(
+                sandbox_mode=scaffold.sandbox_mode or "read-only",
+                web_search=False,
+                network_access=False,
+                use_native_tools=True,
+                disabled_features=list(CODEX_DISABLED_FEATURES),
+                codex_model=model.model_name,
+                reasoning_effort=model.reasoning_effort,
+                cli_version=scaffold.cli_version,
+            )
+        elif scaffold.sandbox_mode:
+            fields["sandbox_mode"] = scaffold.sandbox_mode
     return get_scaffold_class(scaffold.scaffold_type).config_class.model_validate(fields)
 
 

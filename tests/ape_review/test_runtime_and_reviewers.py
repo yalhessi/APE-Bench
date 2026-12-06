@@ -500,9 +500,17 @@ def test_every_shipped_model_and_scaffold_pair_builds_a_contained_ape_config(mod
         assert config.setting_sources == [] and config.strict_mcp_config and "Bash" in config.disallowed_tools
         assert (config.claude_model is not None) == (m.route == "subscription")
     elif s.scaffold_type == "codex":
-        assert config.sandbox_mode == "read-only" and not config.web_search and config.use_native_tools
-        assert {"shell_tool", "unified_exec"} <= set(config.disabled_features)
+        assert config.sandbox_mode == "read-only" and not config.web_search and not config.network_access
         assert config.subscription_route == (m.route == "subscription")
+        if m.route == "subscription":
+            assert config.use_native_tools and config.uses_relative_workspace_paths
+            assert {"shell_tool", "unified_exec", "goals"} <= set(config.disabled_features)
+            assert config.codex_model == m.model_name and config.reasoning_effort == m.reasoning_effort
+            assert config.cli_version == s.cli_version
+        else:
+            assert not config.use_native_tools and not config.uses_relative_workspace_paths
+            assert config.disabled_features == [] and config.relayed_builtin_tools is None
+            assert config.cli_version is None
 
 
 @pytest.mark.parametrize("use_workspace", [True, False])
@@ -533,8 +541,124 @@ def test_codex_subscription_model_builds_clean_codex_steps(use_workspace, tmp_pa
     assert (config.codex_model, config.reasoning_effort, config.cli_version) == ("gpt-6.2-sol", "xhigh", "0.172.0")
     assert config.llm_config.model_name is None and config.relayed_builtin_tools is None
     assert config.sandbox_mode == "read-only" and config.use_native_tools and not config.web_search
-    assert {"shell_tool", "unified_exec", "memories", "plugins"} <= set(config.disabled_features)
+    assert config.uses_relative_workspace_paths is True
+    assert {"shell_tool", "unified_exec", "memories", "plugins", "goals"} <= set(config.disabled_features)
     assert ctx.trace[0].model == "gpt-6.2-sol" and ctx.trace[0].scaffold == "codex"
+
+
+def test_codex_subscription_tasks_and_native_file_tools_end_to_end(tmp_path):
+    """Caller-level integration check for `codex_gpt_6_2_sol` + `codex_sub` across both task types,
+    `CodexScaffold._initial_prompt()`, and the real native MCP `FileSystemToolsProvider`."""
+    import logging
+
+    from fastmcp import Client, FastMCP
+
+    from ape.scaffolds.codex.scaffold import CodexScaffold
+    from ape.tasks.packet_session import (
+        DIR_TOKEN,
+        PACKET_SESSION_TASK_TYPE,
+        PacketSessionTask,
+        output_problems,
+    )
+    from ape.toolkits.file_system import FileSystemToolsProvider
+    from ape_review.config import load_model, load_scaffold
+
+    config = runtime.scaffold_config(load_model("codex_gpt_6_2_sol", CONFIGS), load_scaffold("codex_sub", CONFIGS))
+
+    reviewed_repo = tmp_path / "reviewed_repo"
+    (reviewed_repo / "Mathlib").mkdir(parents=True)
+    (reviewed_repo / "Mathlib" / "Foo.lean").write_text(
+        "theorem Foo.bar_le (x : Nat) : x ≤ x := le_rfl\n", encoding="utf-8")
+    (reviewed_repo / "Root.lean").write_text(
+        "theorem root_marker : True := trivial\n", encoding="utf-8")
+
+    # Sibling outside workspaces/ (both right above attempt/workspaces and at tmp_path root).
+    ws_attempt = tmp_path / "ws_attempt"
+    ws_attempt.mkdir()
+    outside_gold = ws_attempt / "gold.json"
+    outside_gold.write_text('{"secret": "SECRET_GOLD_ASK"}\n', encoding="utf-8")
+
+    ws_task = create_task_from_data(workspace_payload(reviewed_repo), config.model_copy(deep=True))
+    pkt_data = {
+        "task_type": PACKET_SESSION_TASK_TYPE,
+        "task_id": "pkt-1",
+        "brief": f"Read `packet.json` in `{DIR_TOKEN}` and write `result.json` there.",
+        "files": [{"path": "packet.json", "content": '{"case": "mathlib4#42814"}'}],
+        "outputs": [{"name": "result.json", "kind": "json"}],
+    }
+    pkt_task = create_task_from_data(pkt_data, config.model_copy(deep=True))
+    assert isinstance(ws_task, ReviewWorkspaceTask) and isinstance(pkt_task, PacketSessionTask)
+
+    async def noop_done(_result):
+        return None
+
+    async def scenario():
+        await ws_task.setup(noop_done, "cli", attempt_path=ws_attempt)
+        await pkt_task.setup(noop_done, "cli", attempt_path=tmp_path / "pkt_attempt")
+
+        ws_prompt = await ws_task.create_user_prompt()
+        assert "read-only at `target`" in ws_prompt
+        assert str(ws_task.target_workspace.path) not in ws_prompt
+
+        pkt_prompt = await pkt_task.create_user_prompt()
+        assert pkt_task.folder_reference == "scratch/packet"
+        assert "`scratch/packet`" in pkt_prompt
+        assert str(pkt_task.packet_dir.resolve()) not in pkt_prompt
+
+        for task in (ws_task, pkt_task):
+            scaffold = CodexScaffold()
+            scaffold.logger = logging.getLogger("test_codex_sub_integration")
+            scaffold.task = task
+            initial = await scaffold._initial_prompt(str(task.workspaces_dir))
+            assert "Use relative paths in file operations:" in initial
+            assert "`scratch/`" in initial
+            assert "Never use relative paths" not in initial
+
+        # Workspace task: real native MCP file tools against symlinked target/ and outside gold.json.
+        ws_mcp = FastMCP("ws-native")
+        FileSystemToolsProvider(task=ws_task, config=ws_task.config).register_tools(
+            ws_mcp, {"file_read", "content_search", "file_search"})
+        async with Client(ws_mcp) as client:
+            read_res = await client.call_tool("file_read", {"file_path": "target/Mathlib/Foo.lean"})
+            read_body = read_res.structured_content
+            assert read_body["success"] is True and "Foo.bar_le" in read_body["content"]
+
+            top_search = (await client.call_tool(
+                "content_search", {"content_pattern": "root_marker", "path": "target/*.lean"})).structured_content
+            assert top_search["success"] is True and top_search["files_with_matches"] == 1
+            assert top_search["results"][0]["path"] == "target/Root.lean"
+
+            deep_search = (await client.call_tool(
+                "content_search", {"content_pattern": "Foo.bar_le", "path": "target/**/*.lean"})).structured_content
+            assert deep_search["success"] is True and deep_search["files_with_matches"] == 1
+            assert deep_search["results"][0]["path"] == "target/Mathlib/Foo.lean"
+
+            for escape_path in (str(outside_gold), str(ws_attempt / "*.json"), "../*", "../gold.json"):
+                escaped = (await client.call_tool(
+                    "content_search", {"content_pattern": "SECRET_GOLD_ASK", "path": escape_path})).structured_content
+                assert escaped["success"] is False
+                assert "SECRET_GOLD_ASK" not in json.dumps(escaped)
+
+        # Packet task: real native MCP file_write to <folder_reference>/result.json satisfies output_problems.
+        pkt_mcp = FastMCP("pkt-native")
+        FileSystemToolsProvider(task=pkt_task, config=pkt_task.config).register_tools(
+            pkt_mcp, {"file_read", "file_write"})
+        async with Client(pkt_mcp) as client:
+            pkt_read = (await client.call_tool(
+                "file_read", {"file_path": f"{pkt_task.folder_reference}/packet.json"})).structured_content
+            assert pkt_read["success"] is True and "mathlib4#42814" in pkt_read["content"]
+
+            written = (await client.call_tool(
+                "file_write", {
+                    "file_path": f"{pkt_task.folder_reference}/result.json",
+                    "content": '{"findings": [], "message": "ok"}',
+                })).structured_content
+            assert written["success"] is True
+
+        found, problems = output_problems(pkt_task.packet_dir, pkt_task.data.outputs)
+        assert problems == [] and json.loads(found["result.json"]) == {"findings": [], "message": "ok"}
+
+    run(scenario())
 
 
 @pytest.mark.parametrize("use_workspace", [True, False])

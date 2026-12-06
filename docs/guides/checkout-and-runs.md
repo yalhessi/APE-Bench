@@ -4,16 +4,20 @@ The operational notes below were moved from the October project guide. Provider 
 
 ## Git
 
-- **Branches.** `develop` is the integration branch (successor of `september-checkpoint`). `main` is
-  the upstream APE-Bench drop; the guard hook refuses commits there. Work that may not land — a new
-  experiment, a speculative refactor — goes on a topic branch off `develop` and is merged only when it
-  succeeds. If it is abandoned, write its `docs/dead-ends.md` entry first, then delete the branch.
+- **Branches.** `ape-review` is the active integration branch (this main checkout) for the review
+  tool, configs, and studies. `ape-framework` (`.claude/worktrees/ape-framework`) is the active
+  branch for `src/ape/` engine and scaffold changes, merged into `ape-review`. `develop` is frozen
+  as a read-only historical lab notebook (ADR 0004, parked in `.claude/worktrees/develop-legacy`).
+  `main` is the upstream APE-Bench drop; the guard hook refuses commits there. Work that may not
+  land — a new experiment, a speculative refactor — goes on a topic branch off `ape-review` (or
+  `ape-framework` for engine changes) and is merged only when it succeeds. If it is abandoned, write
+  its `docs/dead-ends.md` entry first, then delete the branch.
 - **One working tree per session.** A branch is a pointer; the working tree is the files. Two
   sessions in one directory share the files whatever branch each believes it is on, so a switch in
   one rewrites the other's files under it (2026-09-12: `baseline-solo-agent` was created in a tree
   another session was committing to `develop` from; that commit landed on the wrong branch and
   `develop` had to be reset by hand). A new thread while this tree is in use starts in a worktree:
-  `git worktree add -b <topic> .claude/worktrees/<topic> develop && .claude/worktree-setup.sh
+  `git worktree add -b <topic> .claude/worktrees/<topic> ape-review && .claude/worktree-setup.sh
   .claude/worktrees/<topic>` — the setup links the venv, `.ape/` and the untracked data stores from
   the main checkout, never tracked files. The `[session]` line reports other sessions in the tree,
   and the guard refuses `switch/checkout/rebase/clean/reset --hard` while any exist. The stash stack
@@ -21,12 +25,12 @@ The operational notes below were moved from the October project guide. Provider 
   WIP commit. The shared venv's editable install pins `ape` to the main checkout, so `pytest.ini`
   and the Claude Code settings put `src` first and `assert_repo_root` refuses a mixed tree; in your
   own shell in a worktree, `export PYTHONPATH=$PWD/src`.
-- **The data stores are shared by every worktree, so a branch never regenerates one that `develop`
+- **The data stores are shared by every worktree, so a branch never regenerates one that `ape-review`
   checks.** `data/` is linked, not copied. On 2026-09-24 a topic branch grew `scored_pr_numbers()`
   and rewrote `data/pr_review_v5/review_join` to match, and `develop`'s suite went red for every
   session, because the report no longer counted what `develop`'s source counts. Regenerate such an
   artifact as a step of the merge, not before it. The precedent index was different: an index that
-  excludes *more* PRs still satisfies `develop`'s check, so it could be rebuilt early.
+  excludes *more* PRs still satisfies the integration branch's check, so it could be rebuilt early.
 - **Small logical commits, always.** One commit is one thing, with the suite green. Message form is
   `<area>: <what changed, and why it is right>`, measurements in the body (see `git log`). Commit at
   each step boundary — a standing instruction (2026-09-11): uncommitted work spanning steps is how the

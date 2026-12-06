@@ -774,6 +774,58 @@ def test_generation_id_hash_for_fixed_inputs() -> None:
         assert gid() == stashed
 
 
+@pytest.mark.parametrize(
+    ("model", "scaffold", "expected_reviewer_id", "expected_generation_id"),
+    [
+        (
+            "opus_5_5",
+            "claude_code_sub",
+            "45f348cae5aa878791800da891f2ff7f0e7dfc85f601ddd1f499923ac8d82821",
+            "c7ae0134a405b742e6d41d42d7de18c40f0e4e923e63fe3eafd8e83fce41a032",
+        ),
+        (
+            "elm_gpt_6_2_sol",
+            "claude_code_sub",
+            "ddb0153208cdd7ac3aa6056fe3c9c38887cb42bb2bdc29254fbc67c636373141",
+            "d11bea4e1adb2e9e191d4f7bc71e54b2fab5b4adeb564fd8975b0a1a629bd38f",
+        ),
+        (
+            "elm_gpt_6_2_sol",
+            "codex_ro",
+            "37df30a18ea05b771826d458960c89181af73641d8204464d89a47606da8b684",
+            "3fb9e5a3074e3098370e6640804af5ae46a0f2fdaaa481975331226a123d067d",
+        ),
+    ],
+)
+def test_historical_run_inputs_identities_match_origin_ape_review(
+    model: str, scaffold: str, expected_reviewer_id: str, expected_generation_id: str
+) -> None:
+    """Pinned 64-char hex reviewer_id and generation_id hashes verified against origin/ape-review
+    (`efc19d67`), so any accidental drift in shipped configs, prompts, or identity hashing fails loudly."""
+    case = PRInput(
+        case_id=CASE,
+        pr_number=42814,
+        base_sha="base",
+        reviewed_head_sha="head",
+        patch_sha256="p" * 64,
+        title=TextProvenance(text="feat: add Foo.bar_le"),
+        description=TextProvenance(text="Adds a lemma."),
+        diff="+theorem Foo.bar_le : True := trivial",
+        changed_files=[],
+    )
+    inputs = run_inputs(
+        reviewer="solo",
+        reviewer_config={},
+        model=model,
+        scaffold=scaffold,
+        case=case,
+        cutoff_at="2026-01-01T00:00:00Z",
+        configs_root=REPO_CONFIGS,
+    )
+    assert inputs.reviewer_id == expected_reviewer_id
+    assert inputs.generation_id == expected_generation_id
+
+
 def test_run_archived_calls_once_requeues_a_failure_and_then_serves_the_seal(tmp_path: Path) -> None:
     calls: list[int] = []
 
