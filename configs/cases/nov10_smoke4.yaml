@@ -1,0 +1,15 @@
+# Four diagnostic PRs from nov10 (16 agreed asks) for a fast, informative smoke check of
+# issue_v1 and resolution_v1 recall (all 4 workspaces built, all 4 previously scored on ELM
+# GPT-6.2 Sol and Opus 5.5 under claude_code_sub):
+#   - 30458 (4 asks, AI-authored small12): ELM 0r/3p issue, 0r/0p resol; Opus 4r/0p issue, 3r/1p resol
+#   - 34091 (6 asks, small12): ELM 3.0r issue, 2.5r resol; Opus 5.0r issue, 5.0r resol
+#   - 42184 (2 asks, post-cutoff): ELM 2/2 issue & resol; Opus 2/2 issue & resol (sanity floor)
+#   - 43167 (4 asks, post-cutoff): ELM 2/4 issue & resol; Opus 2/4 issue & resol (post-cutoff headroom)
+name: nov10_smoke4
+cases_jsonl: data/ape_review_sets/nov10/cases.jsonl
+cases_sha256: fd64aec2112bc55e4a761ea9d8905147f3f98f5ef2b47118590c5a4f048bc96c
+pr_numbers: [30458, 34091, 42184, 43167]
+exposure: dev_exposed
+gold_path: data/ape_review_sets/nov10/gold.jsonl
+strata_path: data/ape_review_sets/nov10/strata.jsonl
+cutoffs_path: data/ape_review_sets/nov10/cutoffs.json

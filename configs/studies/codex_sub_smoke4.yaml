@@ -1,0 +1,25 @@
+# End-to-end smoke study for GPT-6.2 Sol on the Codex ChatGPT subscription route ($0 ELM spend).
+# Exercises both ReviewWorkspaceTask (solo review) and PacketSessionTask (blind judge) on 4
+# diagnostic nov10 PRs (16 agreed asks) with known ELM GPT-6.2 Sol and Opus 5.5 baselines.
+study_id: codex_sub_smoke4
+cases: nov10_smoke4
+models: [codex_gpt_6_2_sol]
+scaffolds: [codex_sub]
+samples: 1
+cutoff_policy: pr_opening
+baseline_arm: solo
+execution:
+  max_concurrency: 4
+  per_route_concurrency: {subscription: 2, provider: 4}
+  judge_concurrency: 2
+scorer:
+  matcher_model: codex_gpt_6_2_sol
+  matcher_scaffold: codex_sub
+  num_readers: 1
+  rubrics: [issue_v1, resolution_v1]
+  reading_budgets: [5, null]
+  single_review: true
+arms:
+  - name: solo
+    reviewer: solo
+    config: {}
