@@ -21,6 +21,7 @@ from .utils import (
     generate_unified_diff, generate_word_diff, search_content_with_timeout,
     grep_candidate_files_async,
     add_line_numbers, resolve_search_paths, calculate_relative_path, walk_workspace_files,
+    is_contained_workspace_path,
     validate_file_exists_and_is_file,
     check_file_size_limit, read_file_content_safe, apply_line_range_to_content,
     get_default_config_values,
@@ -174,12 +175,15 @@ class FileSystemProvider:
             self.logger.error(f"Failed to construct executor {executor_class.__name__}: {e}")
             return None
 
-    def _resolve_path(self, file_path: Path) -> Tuple[bool, Optional[Path], Optional[str]]:
+    def _resolve_path(
+        self, file_path: Path, *, allow_overlay: bool = True
+    ) -> Tuple[bool, Optional[Path], Optional[str]]:
         """
         Resolve file path relative to workspaces_dir with security check.
 
         Args:
             file_path: Path relative to workspaces_dir (e.g., 'scratch/file.lean', 'target/Data.lean')
+            allow_overlay: Whether read-only Lean overlay symlinks into a base checkout are allowed.
 
         Returns:
             Tuple[success, resolved_path, error_msg]:
@@ -195,7 +199,8 @@ class FileSystemProvider:
         Security:
             - Rejects absolute paths (which would escape workspaces_dir)
             - Rejects paths with ".." (path traversal attack)
-            - After these checks, resolves to handle symlinks (workspaces can be symlinks)
+            - Verifies the resolved target stays within the provisioned workspace root for its
+              top-level workspace entry (so symlinks escaping the workspace are rejected)
         """
         try:
             # Security check 1: Reject absolute paths
@@ -208,8 +213,14 @@ class FileSystemProvider:
             if '..' in file_path.parts:
                 return False, None, f"Parent directory references (..) are not allowed: {file_path}"
 
-            # Safe to join and resolve (workspaces can be symlinks, that's OK)
-            resolved = (self.workspaces_dir / file_path).resolve()
+            # Security check 3: Verify the resolved path stays inside its provisioned workspace root
+            candidate = self.workspaces_dir / file_path
+            if not is_contained_workspace_path(
+                candidate, self.workspaces_dir, allow_overlay=allow_overlay
+            ):
+                return False, None, f"Path escapes workspace containment: {file_path}"
+
+            resolved = candidate.resolve()
 
             return True, resolved, None
 
@@ -496,14 +507,20 @@ class FileSystemProvider:
             results = []
             count = 0
             truncated = False
-            
-            # Same traversal as content_search: symlinked directories are descended and
-            # hidden ones skipped, so a workspace overlay does not silently hide the corpus.
-            for file_path in walk_workspace_files(resolved_path, recursive):
+            containment_cache: Dict[Path, Tuple[Path, Optional[Path], Optional[Path]]] = {}
+
+            # Walk through the unresolved workspace path (e.g. workspaces/target even when target is
+            # a symlink to a shared reviewed workspace) so results retain their workspace-relative
+            # prefix, while checking containment on every yielded file.
+            search_root = self.workspaces_dir / directory_path
+            for file_path in walk_workspace_files(search_root, recursive):
                 if not file_path.is_file():
                     continue
-                
-                
+                if not is_contained_workspace_path(
+                    file_path, self.workspaces_dir, cache=containment_cache
+                ):
+                    continue
+
                 # Apply file name pattern filtering (required)
                 # Convert file path to relative path for matching
                 try:
@@ -571,8 +588,8 @@ class FileSystemProvider:
         try:
             # A write may create a file, and the search cache is a list of files.
             self._invalidate_search_paths()
-            # Resolve path
-            success, resolved_path, error_msg = self._resolve_path(file_path)
+            # Resolve path (writes never traverse overlay symlinks into a base checkout)
+            success, resolved_path, error_msg = self._resolve_path(file_path, allow_overlay=False)
             if not success:
                 return {
                     "success": False,
@@ -807,7 +824,9 @@ class FileSystemProvider:
             is_derived = False
             if target_file_path:
                 # User explicitly provides target path
-                success, target_resolved_path, error_msg = self._resolve_path(target_file_path)
+                success, target_resolved_path, error_msg = self._resolve_path(
+                    target_file_path, allow_overlay=False
+                )
                 if not success:
                     return {
                         "success": False,
@@ -816,9 +835,15 @@ class FileSystemProvider:
 
                 is_derived = True
             else:
-                # Source file in-place edit
-
-                target_resolved_path = source_resolved_path
+                # Source file in-place edit: reject writes traversing overlay symlinks
+                success, target_resolved_path, error_msg = self._resolve_path(
+                    file_path, allow_overlay=False
+                )
+                if not success:
+                    return {
+                        "success": False,
+                        "error": error_msg
+                    }
                 target_file_path = file_path
 
             
@@ -1109,7 +1134,9 @@ class FileSystemProvider:
                 return validation_error
 
             # Resolve output path
-            success, output_resolved_path, error_msg = self._resolve_path(output_path)
+            success, output_resolved_path, error_msg = self._resolve_path(
+                output_path, allow_overlay=False
+            )
             if not success:
                 return {
                     "success": False,

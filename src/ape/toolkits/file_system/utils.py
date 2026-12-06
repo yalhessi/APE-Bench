@@ -374,88 +374,110 @@ def format_omission_marker(omission_marker: str, omitted_count: Optional[int] = 
 
 
 _GLOB_CHARS = ("*", "?", "[")
+_REVIEWED_WORKSPACE_KEY_RE = re.compile(r"^[0-9a-f]{40}\+[0-9a-f]{12}$")
 
 
 def _has_glob_wildcard(text: str) -> bool:
     return any(ch in text for ch in _GLOB_CHARS)
 
 
-def _overlay_roots(ws_entry: Path) -> List[Path]:
-    """Resolved root for a provisioned workspace entry plus any read-only base overlay roots.
+def _workspace_entry_and_rel(rel_path: Path, base_workspace: Path) -> Tuple[Path, Path]:
+    """Map a relative workspace path to its provisioned workspace entry and inner relative path."""
+    parts = rel_path.parts
+    if not parts:
+        return base_workspace, Path(".")
+    if parts[0] == "reference" and len(parts) >= 2:
+        ref_entry = base_workspace / "reference" / parts[1]
+        if ref_entry.is_dir() or (not ref_entry.exists() and not ref_entry.is_symlink()):
+            inner = Path(*parts[2:]) if len(parts) > 2 else Path(".")
+            return ref_entry, inner
+        return base_workspace / "reference", Path(*parts[1:])
+    entry = base_workspace / parts[0]
+    if entry.is_dir() or (not entry.exists() and not entry.is_symlink()):
+        inner = Path(*parts[1:]) if len(parts) > 1 else Path(".")
+        return entry, inner
+    return base_workspace, rel_path
 
-    A review workspace (`target` or `reference/<name>`) can itself be a symlink to a shared
-    reviewed workspace, and may contain top-level directory symlinks (e.g. `.lake -> base/.lake`)
-    into its base checkout. Matching the symlink name to its target directory name admits the
-    base checkout root without opening arbitrary file or renamed-directory symlinks.
+
+def _entry_containment_info(
+    entry: Path,
+    cache: Optional[Dict[Path, Tuple[Path, Optional[Path], Optional[Path]]]] = None,
+) -> Tuple[Path, Optional[Path], Optional[Path]]:
+    """Return `(home, reviewed_base, lake_overlay_base)` for a provisioned workspace entry.
+
+    Never authorizes an arbitrary symlink's `.parent`:
+    - `home` is the exact resolved path of the provisioned entry itself.
+    - `reviewed_base` is ONLY the exact sibling `<40-hex>` base checkout when `home.name`
+      is a reviewed-workspace key (`<40-hex>+<12-hex>`).
+    - `lake_overlay_base` is used ONLY for exact mirrored-path verification inside a read-only
+      Lean source overlay (`home/.lake` -> `<base>/.lake`), never as a blanket allowed root.
     """
-    home = ws_entry.resolve()
-    roots: List[Path] = [home]
-    if home.is_dir():
+    if cache is not None and entry in cache:
+        return cache[entry]
+    home = entry.resolve()
+    reviewed_base: Optional[Path] = None
+    lake_overlay_base: Optional[Path] = None
+    if entry.name != "scratch" and home.is_dir():
+        if _REVIEWED_WORKSPACE_KEY_RE.match(home.name):
+            candidate_base = (home.parent / home.name.split("+", 1)[0]).resolve()
+            if candidate_base.is_dir():
+                reviewed_base = candidate_base
+        lake_link = home / ".lake"
+        if lake_link.is_symlink():
+            try:
+                lake_target = lake_link.resolve()
+            except OSError:
+                lake_target = None
+            if lake_target is not None and lake_target.is_dir() and lake_target.name == ".lake":
+                lake_overlay_base = lake_target.parent
+    info = (home, reviewed_base, lake_overlay_base)
+    if cache is not None:
+        cache[entry] = info
+    return info
+
+
+def is_contained_workspace_path(
+    candidate: Path,
+    base_workspace: Path,
+    *,
+    allow_overlay: bool = True,
+    cache: Optional[Dict[Path, Tuple[Path, Optional[Path], Optional[Path]]]] = None,
+) -> bool:
+    """Return True iff `candidate` stays within its provisioned workspace root under `base_workspace`."""
+    try:
+        rel_path = candidate.relative_to(base_workspace)
+    except ValueError:
         try:
-            for child in home.iterdir():
-                if not child.is_symlink():
-                    continue
-                try:
-                    target = child.resolve()
-                except OSError:
-                    continue
-                if target.is_dir() and target.name == child.name:
-                    base_root = target.parent
-                    if base_root not in roots:
-                        roots.append(base_root)
-        except OSError:
-            pass
-    return roots
-
-
-def _allowed_roots_for_workspace_entry(entry: Path) -> List[Path]:
-    """Resolved containment roots for one direct child of `base_workspace`."""
-    if not entry.is_dir():
-        return []
-    name = entry.name
-    if name == "scratch":
-        return [entry.resolve()]
-    if name == "reference":
-        roots: List[Path] = [entry.resolve()]
-        try:
-            for child in entry.iterdir():
-                if child.is_dir():
-                    for root in _overlay_roots(child):
-                        if root not in roots:
-                            roots.append(root)
-        except OSError:
-            pass
-        return roots
-    return _overlay_roots(entry)
-
-
-def _allowed_search_roots(path_input: Path, base_workspace: Path) -> List[Path]:
-    """Containment roots allowed for `path_input` under `base_workspace`."""
-    parts = path_input.parts
-    if parts and not _has_glob_wildcard(parts[0]):
-        top_entry = base_workspace / parts[0]
-        if top_entry.is_dir():
-            return _allowed_roots_for_workspace_entry(top_entry)
-        return [base_workspace.resolve()]
-
-    roots: List[Path] = [base_workspace.resolve()]
-    if base_workspace.is_dir():
-        try:
-            for child in base_workspace.iterdir():
-                for root in _allowed_roots_for_workspace_entry(child):
-                    if root not in roots:
-                        roots.append(root)
-        except OSError:
-            pass
-    return roots
-
-
-def _is_within_allowed_roots(candidate: Path, allowed_roots: List[Path]) -> bool:
+            rel_path = candidate.relative_to(base_workspace.resolve())
+        except ValueError:
+            return False
+    if ".." in rel_path.parts:
+        return False
     try:
         resolved = candidate.resolve()
     except OSError:
         return False
-    return any(resolved.is_relative_to(root) for root in allowed_roots)
+
+    entry, inner_rel = _workspace_entry_and_rel(rel_path, base_workspace)
+    try:
+        home, reviewed_base, lake_overlay_base = _entry_containment_info(entry, cache)
+    except OSError:
+        return False
+
+    if resolved.is_relative_to(home):
+        return True
+    if not allow_overlay:
+        return False
+    if reviewed_base is not None and resolved.is_relative_to(reviewed_base):
+        return True
+    if lake_overlay_base is not None and inner_rel != Path("."):
+        try:
+            expected = (lake_overlay_base / inner_rel).resolve()
+        except OSError:
+            return False
+        if resolved == expected and resolved.is_relative_to(lake_overlay_base):
+            return True
+    return False
 
 
 def resolve_search_paths(path_input: Path, base_workspace: Path, recursive: bool,
@@ -478,7 +500,7 @@ def resolve_search_paths(path_input: Path, base_workspace: Path, recursive: bool
         if ".." in path_input.parts:
             raise ValueError(f"Parent directory references (..) are not allowed: {path_input}")
 
-        allowed_roots = _allowed_search_roots(path_input, base_workspace)
+        containment_cache: Dict[Path, Tuple[Path, Optional[Path], Optional[Path]]] = {}
         path_pattern = str(path_input)
         
         # Check if contains wildcard
@@ -489,7 +511,9 @@ def resolve_search_paths(path_input: Path, base_workspace: Path, recursive: bool
             files_to_search = []
             for match in glob.glob(glob_pattern, recursive=True):
                 match_path = Path(match)
-                if match_path.is_file() and _is_within_allowed_roots(match_path, allowed_roots):
+                if match_path.is_file() and is_contained_workspace_path(
+                    match_path, base_workspace, cache=containment_cache
+                ):
                     files_to_search.append(match_path)
             return files_to_search
         
@@ -500,11 +524,19 @@ def resolve_search_paths(path_input: Path, base_workspace: Path, recursive: bool
         
         if resolved_path.exists():
             if resolved_path.is_file():
-                if _is_within_allowed_roots(resolved_path, allowed_roots):
+                if is_contained_workspace_path(
+                    resolved_path, base_workspace, cache=containment_cache
+                ):
                     files_to_search.append(resolved_path)
             elif resolved_path.is_dir():
+                if not is_contained_workspace_path(
+                    resolved_path, base_workspace, cache=containment_cache
+                ):
+                    return []
                 for candidate in walk_workspace_files(resolved_path, recursive):
-                    if _is_within_allowed_roots(candidate, allowed_roots):
+                    if is_contained_workspace_path(
+                        candidate, base_workspace, cache=containment_cache
+                    ):
                         files_to_search.append(candidate)
         
         return files_to_search

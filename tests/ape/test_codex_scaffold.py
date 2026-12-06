@@ -35,13 +35,29 @@ def test_the_attempt_config_routes_through_the_relay_and_pre_approves_ape_tools(
         "name": "relay", "base_url": "http://localhost:4000", "wire_api": "responses"}
     core = settings["mcp_servers"]["core"]
     assert core["url"] == "http://localhost:5000/mcp"
-    assert core["required"] is True
+    assert "required" not in core, "relay route preserves historical codex_ro failure semantics"
     assert core["default_tools_approval_mode"] == "approve", "exec mode cancels unapproved calls"
     assert settings["features"] == {"shell_tool": False, "unified_exec": False}
     assert settings["sandbox_mode"] == "read-only" and settings["web_search"] == "disabled"
     assert settings["project_doc_max_bytes"] == 0, "no AGENTS.md from the repository above"
-    assert settings["model_catalog_json"] == str(tmp_path / "model_catalog.json")
+    assert settings["model_catalog_json"] == str((tmp_path / "model_catalog.json").resolve())
     assert _config().mcp_server_name == "mcp__core__", "the names Claude Code gives the same tools"
+
+
+def test_codex_config_resolves_relative_catalog_and_workspace_write(tmp_path, monkeypatch):
+    from ape.scaffolds.codex.scaffold import codex_config
+
+    monkeypatch.chdir(tmp_path)
+    rel_catalog = Path("rel_archive/.codex/model_catalog.json")
+    rel_catalog.parent.mkdir(parents=True)
+    rel_catalog.write_text("{}")
+
+    cfg = _config(sandbox_mode="workspace-write", network_access=True)
+    settings = codex_config(cfg, "gpt-5.2", "http://localhost:4000", "http://localhost:5000/mcp", rel_catalog)
+    assert settings["sandbox_workspace_write"] == {"network_access": True}
+    assert settings["model_catalog_json"] == str(rel_catalog.resolve())
+    assert Path(settings["model_catalog_json"]).is_absolute()
+    assert "required" not in settings["mcp_servers"]["core"]
 
 
 def _manager(tmp_path):
@@ -237,6 +253,7 @@ def test_cli_overlay_environment_never_copies_codex_credentials_or_sessions(tmp_
     (user_codex / "sessions" / "2026").mkdir(parents=True)
     (user_codex / "auth.json").write_text('{"token": "secret"}')
     (user_codex / "auth_cache.json").write_text('{"token": "secret2"}')
+    (user_codex / ".credentials.json").write_text('{"oauth": "mcp-secret"}')
     (user_codex / "state.sqlite").write_bytes(b"sqlite")
     (user_codex / "state.sqlite-wal").write_bytes(b"wal")
     (user_codex / "sessions" / "2026" / "rollout.jsonl").write_text("{}\n")
@@ -284,6 +301,7 @@ def test_cli_overlay_environment_never_copies_codex_credentials_or_sessions(tmp_
     assert (overlay_codex / "custom.toml").is_file()
     assert not (overlay_codex / "auth.json").exists()
     assert not (overlay_codex / "auth_cache.json").exists()
+    assert not (overlay_codex / ".credentials.json").exists()
     assert not (overlay_codex / "state.sqlite").exists()
     assert not (overlay_codex / "state.sqlite-wal").exists()
     assert not (overlay_codex / "sessions").exists()

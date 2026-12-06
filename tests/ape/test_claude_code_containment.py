@@ -663,3 +663,45 @@ def test_the_session_cwd_is_one_resolved_spelling(tmp_path):
     scaffold = object.__new__(ClaudeCodeScaffold)
     scaffold.task = SimpleNamespace(workspaces_dir=link / "workspaces")
     assert scaffold._session_cwd() == real.resolve()
+
+
+def test_claude_initial_prompt_matches_workspace_path_convention(tmp_path):
+    import asyncio
+    import logging
+    from types import SimpleNamespace
+
+    from ape.llm_clients.config import LLMConfig
+    from ape.scaffolds.claude_code.scaffold import ClaudeCodeScaffold
+    from ape.tasks.models import WorkspaceInfo
+
+    scratch_dir = tmp_path / "workspaces" / "scratch"
+    target_dir = tmp_path / "workspaces" / "target"
+    scratch_dir.mkdir(parents=True)
+    target_dir.mkdir(parents=True)
+
+    async def _user_prompt():
+        return "Do the review."
+
+    def _build(use_native_tools: bool) -> str:
+        scaffold = ClaudeCodeScaffold()
+        scaffold.logger = logging.getLogger("test_claude_code_containment")
+        scaffold.task = SimpleNamespace(
+            config=ClaudeCodeConfig(
+                llm_config=LLMConfig(model_name="gpt_5.2"),
+                use_native_tools=use_native_tools,
+            ),
+            scratch_workspace=WorkspaceInfo(name="scratch", path=scratch_dir),
+            target_workspace=WorkspaceInfo(name="target", path=target_dir),
+            reference_workspaces=[],
+            create_user_prompt=_user_prompt,
+        )
+        return asyncio.run(scaffold._initial_prompt(str(tmp_path / "workspaces")))
+
+    rel_prompt = _build(use_native_tools=True)
+    assert "Use relative paths in file operations:" in rel_prompt
+    assert "`scratch/`" in rel_prompt and "`target/`" in rel_prompt
+    assert "Never use relative paths" not in rel_prompt
+
+    abs_prompt = _build(use_native_tools=False)
+    assert "Use absolute paths in file operations:" in abs_prompt
+    assert "Never use relative paths." in abs_prompt

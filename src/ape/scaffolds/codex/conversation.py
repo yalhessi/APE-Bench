@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, TYPE_CHECKING
 
 from ape.llm_clients.models import TokenUsage
+from ape.scaffolds.base import FatalSessionError
 from ape.scaffolds.utils.base_conversation import BaseConversationManager, limit_error
 
 #: The longest event line read from the CLI. One `item.completed` carries a whole tool result on one
@@ -25,15 +26,22 @@ from ape.scaffolds.utils.base_conversation import BaseConversationManager, limit
 #: (probe_postcutoff_gpt52_Grc_codex_rep2, LimitOverrunError; the orchestrator's retry ran clean).
 EVENT_LINE_LIMIT = 64 * 1024 * 1024
 
+#: Grace window for draining already-buffered stdout lines after the `codex exec` leader exits,
+#: before breaking out to reap any lingering descendant holding the stdout pipe open.
+LEADER_EXIT_DRAIN_TIMEOUT = 0.5
+
 #: Environment variables that would bill an API key or reroute Codex instead of its ChatGPT login.
 SUBSCRIPTION_REFUSED_ENV = ("OPENAI_API_KEY", "CODEX_API_KEY", "OPENAI_BASE_URL")
+
+#: Host credentials / refresh overrides stripped from the subscription CLI child process.
+SUBSCRIPTION_STRIPPED_ENV = frozenset({"ELM_API_KEY", "CODEX_REFRESH_TOKEN_URL_OVERRIDE"})
 
 if TYPE_CHECKING:
     import logging
     from .relay import CodexRelaySession
 
 
-class CodexSessionError(Exception):
+class CodexSessionError(FatalSessionError):
     """The Codex CLI reported a fatal session error on the subscription route: a spent usage limit,
     a refused login, a failed turn, a non-zero CLI exit, or a session serving a different model,
     provider, reasoning effort, or CLI version than configured.
@@ -171,19 +179,51 @@ def parse_rollout_bytes(data: bytes) -> Dict[str, Any]:
     }
 
 
-def parse_rollout_summary(rollout_path: Path) -> Dict[str, Any]:
-    """Extract session identity, cumulative usage, request count, and rate limits from a Codex rollout."""
+def _read_and_parse_rollout(
+    rollout_path: Path,
+) -> Optional[tuple[bytes, str, Dict[str, Any]]]:
+    """Read, hash, and parse one rollout byte snapshot in a single worker-thread call."""
     data = _read_rollout_bytes(rollout_path)
     if data is None:
-        return {
-            "meta": {},
-            "turn_context": {},
-            "turn_contexts": [],
-            "usage": None,
-            "turns": 0,
-            "rate_limits": [],
-        }
-    return parse_rollout_bytes(data)
+        return None
+    digest = hashlib.sha256(data).hexdigest()
+    summary = parse_rollout_bytes(data)
+    return data, digest, summary
+
+
+def _signal_pgid(pgid: Optional[int], sig: int) -> bool:
+    """Send `sig` to process group `pgid`; return True if the signal was delivered."""
+    if pgid is None:
+        return False
+    try:
+        os.killpg(pgid, sig)
+        return True
+    except (ProcessLookupError, OSError):
+        return False
+
+
+async def _cancel_task(task: Optional[asyncio.Task]) -> None:
+    """Cancel an optional helper task and swallow cancellation/error during teardown."""
+    if task is None:
+        return
+    if not task.done():
+        task.cancel()
+    try:
+        await task
+    except (asyncio.CancelledError, Exception):
+        pass
+
+
+async def _wait_for_leader_exit(proc: asyncio.subprocess.Process) -> int:
+    """Wait until the subprocess leader itself has exited (`proc.returncode is not None`).
+
+    Unlike `proc.wait()`, which in CPython's asyncio subprocess transport does not resolve
+    until all connected stdout/stderr pipes reach EOF, `proc.returncode` is set as soon as
+    the leader exits — even when a lingering descendant still holds the stdout pipe open.
+    """
+    while proc.returncode is None:
+        await asyncio.sleep(0.05)
+    return proc.returncode
 
 
 class CodexConversationManager(BaseConversationManager):
@@ -206,6 +246,7 @@ class CodexConversationManager(BaseConversationManager):
         self._stdout_usage: TokenUsage = TokenUsage()
         self._stdout_turns: int = 0
         self._identity_verified: bool = False
+        self._turn_verified: bool = False
         self._identity_logged: bool = False
         self.session_record: Dict[str, Any] = {"errors": [], "rate_limits": []}
 
@@ -282,7 +323,8 @@ class CodexConversationManager(BaseConversationManager):
             refuse_subscription_api_env(os.environ)
             if self._subscription_codex_home is None:
                 raise RuntimeError("Codex subscription CODEX_HOME was not configured")
-            env = {k: v for k, v in os.environ.items() if k not in SUBSCRIPTION_REFUSED_ENV}
+            blocked = set(SUBSCRIPTION_REFUSED_ENV) | set(SUBSCRIPTION_STRIPPED_ENV)
+            env = {k: v for k, v in os.environ.items() if k not in blocked}
             env.update(HOME=str(workspaces), CODEX_HOME=str(self._subscription_codex_home))
             return env
         env = {k: v for k, v in os.environ.items()
@@ -292,7 +334,11 @@ class CodexConversationManager(BaseConversationManager):
         return env
 
     def _subscription_usage(self) -> TokenUsage:
-        return self._rollout_usage if self._rollout_usage is not None else self._stdout_usage
+        if self._rollout_usage is None:
+            return self._stdout_usage
+        if self._stdout_usage.total_tokens > self._rollout_usage.total_tokens:
+            return self._stdout_usage
+        return self._rollout_usage
 
     def _subscription_turns(self) -> int:
         return max(self._rollout_turns, self._stdout_turns)
@@ -314,9 +360,14 @@ class CodexConversationManager(BaseConversationManager):
         )
         if meta:
             self.session_record["session_meta"] = meta
+        else:
+            self.session_record.pop("session_meta", None)
         if turn_contexts:
             self.session_record["turn_context"] = turn_contexts[-1]
             self.session_record["turn_contexts"] = turn_contexts
+        else:
+            self.session_record.pop("turn_context", None)
+            self.session_record.pop("turn_contexts", None)
 
         wrong: List[str] = []
         if meta:
@@ -372,17 +423,18 @@ class CodexConversationManager(BaseConversationManager):
         """Refresh subscription usage, turns, rate limits and identity from one rollout byte snapshot."""
         if not self._is_subscription_route:
             return
+        read_verified = False
         if self._thread_id and self._subscription_codex_home:
             if self._rollout_path is None:
                 self._rollout_path = await asyncio.to_thread(
                     find_rollout_file, self._subscription_codex_home, self._thread_id
                 )
             if self._rollout_path is not None:
-                data = await asyncio.to_thread(_read_rollout_bytes, self._rollout_path)
-                if data is not None:
-                    digest = hashlib.sha256(data).hexdigest()
-                    summary = parse_rollout_bytes(data)
-                    self._check_subscription_identity(summary)
+                parsed = await asyncio.to_thread(_read_and_parse_rollout, self._rollout_path)
+                if parsed is not None:
+                    data, digest, summary = parsed
+                    # Retain the exact snapshot before identity verification so a pin-mismatch
+                    # error still archives the offending rollout bytes and matching metadata.
                     self._last_rollout_bytes = data
                     self._last_rollout_sha256 = digest
                     if summary["usage"] is not None:
@@ -391,6 +443,13 @@ class CodexConversationManager(BaseConversationManager):
                         self._rollout_turns = summary["turns"]
                     if summary["rate_limits"]:
                         self.session_record["rate_limits"] = summary["rate_limits"]
+                    try:
+                        self._check_subscription_identity(summary)
+                    except Exception:
+                        self._turn_verified = False
+                        raise
+                    read_verified = self._identity_verified
+        self._turn_verified = read_verified
         if enforce_limits:
             self._enforce_subscription_limits()
 
@@ -424,6 +483,7 @@ class CodexConversationManager(BaseConversationManager):
             self.logger.warning("[CodexConversationManager] No pending prompt for this turn; skipping")
             return False
 
+        self._turn_verified = False
         events_path = self.task.attempt_path / "codex_events.jsonl"
         stderr_path = self.task.attempt_path / self.config.logs_dir_name / "codex_stderr.log"
         stderr_path.parent.mkdir(parents=True, exist_ok=True)
@@ -437,9 +497,42 @@ class CodexConversationManager(BaseConversationManager):
                 start_new_session=True)
             self._proc_pgid = self._proc.pid
             stop_watch = asyncio.create_task(self._stop_when_submitted())
+            leader_exit = asyncio.create_task(_wait_for_leader_exit(self._proc))
+            readline_task: Optional[asyncio.Task] = None
             try:
                 with open(events_path, "a", encoding="utf-8") as events:
-                    async for line in self._proc.stdout:
+                    while True:
+                        readline_task = asyncio.create_task(self._proc.stdout.readline())
+                        if leader_exit.done():
+                            try:
+                                line = await asyncio.wait_for(
+                                    readline_task, timeout=LEADER_EXIT_DRAIN_TIMEOUT
+                                )
+                            except asyncio.TimeoutError:
+                                readline_task = None
+                                break
+                            readline_task = None
+                        else:
+                            done, _pending = await asyncio.wait(
+                                {readline_task, leader_exit},
+                                return_when=asyncio.FIRST_COMPLETED,
+                            )
+                            if readline_task in done:
+                                line = readline_task.result()
+                                readline_task = None
+                            else:
+                                # Leader exited while stdout remained open; briefly drain any
+                                # buffered lines, then break so `finally` reaps lingering children.
+                                try:
+                                    line = await asyncio.wait_for(
+                                        readline_task, timeout=LEADER_EXIT_DRAIN_TIMEOUT
+                                    )
+                                except asyncio.TimeoutError:
+                                    readline_task = None
+                                    break
+                                readline_task = None
+                        if not line:
+                            break
                         text = line.decode("utf-8", errors="replace").strip()
                         if not text:
                             continue
@@ -458,13 +551,11 @@ class CodexConversationManager(BaseConversationManager):
                                 fatal_error = exc
                                 await self._terminate()
                                 break
-                await self._proc.wait()
+                if not leader_exit.done():
+                    await leader_exit
             finally:
-                stop_watch.cancel()
-                try:
-                    await stop_watch
-                except (asyncio.CancelledError, Exception):
-                    pass
+                for helper in (readline_task, stop_watch, leader_exit):
+                    await _cancel_task(helper)
                 await self._terminate()
                 returncode = self._proc.returncode if self._proc is not None else None
                 self._proc = None
@@ -489,12 +580,14 @@ class CodexConversationManager(BaseConversationManager):
                 f"Codex subscription turn exited with code {returncode}: {detail[:400]}"
             )
         if self._is_subscription_route and (
-            self._last_rollout_bytes is None or not self._identity_verified
+            self._last_rollout_bytes is None
+            or not self._identity_verified
+            or not self._turn_verified
         ):
             raise CodexSessionError(
                 "Codex subscription turn finished without a verified rollout "
                 f"(thread_id={self._thread_id!r}, rollout={self._rollout_path}, "
-                f"identity_verified={self._identity_verified})"
+                f"identity_verified={self._identity_verified}, turn_verified={self._turn_verified})"
             )
         if self._stop_event.is_set():
             return True
@@ -511,18 +604,8 @@ class CodexConversationManager(BaseConversationManager):
         if proc is None and pgid is None:
             return
 
-        group_alive = False
-        if pgid is not None:
-            try:
-                os.killpg(pgid, signal.SIGTERM)
-                group_alive = True
-            except ProcessLookupError:
-                group_alive = False
-            except OSError:
-                if proc is not None and proc.returncode is None:
-                    proc.terminate()
-                    group_alive = True
-        elif proc is not None and proc.returncode is None:
+        group_alive = _signal_pgid(pgid, signal.SIGTERM)
+        if not group_alive and proc is not None and proc.returncode is None:
             try:
                 proc.terminate()
                 group_alive = True
@@ -533,17 +616,7 @@ class CodexConversationManager(BaseConversationManager):
             try:
                 await asyncio.wait_for(proc.wait(), timeout=timeout)
             except asyncio.TimeoutError:
-                if pgid is not None:
-                    try:
-                        os.killpg(pgid, signal.SIGKILL)
-                    except ProcessLookupError:
-                        pass
-                    except OSError:
-                        try:
-                            proc.kill()
-                        except ProcessLookupError:
-                            pass
-                else:
+                if not _signal_pgid(pgid, signal.SIGKILL):
                     try:
                         proc.kill()
                     except ProcessLookupError:
@@ -551,29 +624,14 @@ class CodexConversationManager(BaseConversationManager):
                 await proc.wait()
         elif group_alive and pgid is not None:
             deadline = asyncio.get_running_loop().time() + min(timeout, 2.0)
-            while True:
-                try:
-                    os.killpg(pgid, 0)
-                except (ProcessLookupError, OSError):
-                    break
+            while _signal_pgid(pgid, 0):
                 if asyncio.get_running_loop().time() >= deadline:
-                    try:
-                        os.killpg(pgid, signal.SIGKILL)
-                    except (ProcessLookupError, OSError):
-                        pass
+                    _signal_pgid(pgid, signal.SIGKILL)
                     break
                 await asyncio.sleep(0.05)
 
-        if pgid is not None and group_alive:
-            try:
-                os.killpg(pgid, 0)
-            except (ProcessLookupError, OSError):
-                pass
-            else:
-                try:
-                    os.killpg(pgid, signal.SIGKILL)
-                except (ProcessLookupError, OSError):
-                    pass
+        if group_alive and _signal_pgid(pgid, 0):
+            _signal_pgid(pgid, signal.SIGKILL)
         if proc is not None and proc.returncode is None:
             await proc.wait()
 

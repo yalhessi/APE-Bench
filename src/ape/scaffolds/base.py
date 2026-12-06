@@ -82,6 +82,7 @@ class BaseScaffold(ABC):
         #: The same ceiling in the other denomination. See `ExecutionLimits`.
         self.token_limit: Optional[int] = None
         self._termination_reason: Optional[ScaffoldTerminationReason] = None
+        self._fatal_error: Optional[Exception] = None
         self.progress_callback: Optional[Callable[[str], Any]] = None
 
     async def _emit_progress(self, message: str) -> None:
@@ -130,6 +131,14 @@ class BaseScaffold(ABC):
             if self.logger:
                 self.logger.debug("Task execution cancelled (this is normal during cleanup)")
             raise
+        except FatalSessionError as e:
+            self._fatal_error = e
+            self._termination_reason = ScaffoldTerminationReason.ERROR
+            if self.logger:
+                self.logger.error(
+                    f"Fatal session error:\n"
+                    f"{traceback.format_exc()}"
+                )
         except Exception as e:
             from ape.llm_clients.config import (
                 ContextLengthExceededError, CostExhaustedError, TokenBudgetExhaustedError)
@@ -348,6 +357,16 @@ class BaseScaffold(ABC):
 
 class ScaffoldExecutionError(Exception):
     """Scaffold execution error."""
+    pass
+
+
+class FatalSessionError(ScaffoldExecutionError):
+    """Raised when a scaffold session is invalid or fatally compromised (e.g., pin mismatch,
+    missing rollout verification, spent usage limit, or refused login).
+
+    Unlike turn/budget limits or normal teardown cancellation, a FatalSessionError invalidates
+    the attempt even if a submission callback already fired before teardown completed.
+    """
     pass
 
 

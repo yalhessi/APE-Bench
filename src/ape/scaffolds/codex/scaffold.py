@@ -241,7 +241,9 @@ class CodexScaffold(BaseScaffold):
                 user_codex_home,
                 overlay_codex_home,
                 dirs_exist_ok=True,
-                ignore=shutil.ignore_patterns("auth.json", "auth*", "*.sqlite*", "sessions"),
+                ignore=shutil.ignore_patterns(
+                    "auth.json", "auth*", ".credentials.json", "*.sqlite*", "sessions"
+                ),
             )
 
         generated_codex_home = self.task.workspaces_dir / ".codex"
@@ -512,16 +514,42 @@ def _atomic_write_bytes(path: Path, data: bytes) -> None:
     os.replace(tmp, path)
 
 
-def _mcp_core_config(mcp_url: str) -> Dict[str, Any]:
+def _mcp_core_config(mcp_url: str, *, required: bool = False) -> Dict[str, Any]:
     """Settings for APE's `core` MCP server, shared by relay and subscription routes."""
-    return {
+    core: Dict[str, Any] = {
         "url": mcp_url,
         "enabled": True,
-        "required": True,
         "default_tools_approval_mode": "approve",
         "startup_timeout_sec": 3600,
         "tool_timeout_sec": 3600,
     }
+    if required:
+        core["required"] = True
+    return core
+
+
+def _codex_base_config(
+    config,
+    model: str,
+    mcp_url: str,
+    catalog: Optional[Path],
+    *,
+    mcp_required: bool,
+) -> Dict[str, Any]:
+    """Common Codex attempt settings shared by relay and subscription routes."""
+    settings: Dict[str, Any] = {
+        "model": model,
+        "approval_policy": config.approval_policy,
+        "sandbox_mode": config.sandbox_mode,
+        "web_search": "live" if config.web_search else "disabled",
+        "project_doc_max_bytes": 0,
+        "mcp_servers": {"core": _mcp_core_config(mcp_url, required=mcp_required)},
+    }
+    if config.sandbox_mode == "workspace-write":
+        settings["sandbox_workspace_write"] = {"network_access": config.network_access}
+    if catalog is not None:
+        settings["model_catalog_json"] = str(catalog.resolve())
+    return settings
 
 
 def codex_config(config, model: str, relay_base_url: str, mcp_url: str,
@@ -534,23 +562,13 @@ def codex_config(config, model: str, relay_base_url: str, mcp_url: str,
     2026-10-01 against a local server. `project_doc_max_bytes = 0`: the workspace sits inside
     this repository, and an AGENTS.md above it would reach the reviewer as CLAUDE.md once did.
     """
-    settings = {
-        "model": model,
-        "model_provider": "relay",
-        "approval_policy": config.approval_policy,
-        "sandbox_mode": config.sandbox_mode,
-        "web_search": "live" if config.web_search else "disabled",
-        "project_doc_max_bytes": 0,
-        "model_providers": {"relay": {"name": "relay", "base_url": relay_base_url,
-                                      "wire_api": "responses"}},
-        "mcp_servers": {"core": _mcp_core_config(mcp_url)},
+    settings = _codex_base_config(config, model, mcp_url, catalog, mcp_required=False)
+    settings["model_provider"] = "relay"
+    settings["model_providers"] = {
+        "relay": {"name": "relay", "base_url": relay_base_url, "wire_api": "responses"}
     }
     if config.disabled_features:
         settings["features"] = {name: False for name in config.disabled_features}
-    if config.sandbox_mode == "workspace-write":
-        settings["sandbox_workspace_write"] = {"network_access": config.network_access}
-    if catalog is not None:
-        settings["model_catalog_json"] = str(catalog)
     return settings
 
 
@@ -559,23 +577,12 @@ def codex_subscription_config(config, model: str, mcp_url: str,
     """The attempt's settings on the subscription route: Codex's built-in OpenAI provider (no relay),
     forced ChatGPT login, explicit model and reasoning effort, required pre-approved MCP `core`
     server, disabled features, and bounded connection retries so network failures fail fast."""
+    settings = _codex_base_config(config, model, mcp_url, catalog, mcp_required=True)
+    settings["model_reasoning_effort"] = config.reasoning_effort
+    settings["forced_login_method"] = "chatgpt"
     features = {name: False for name in config.disabled_features}
     features["unbounded_connection_retries"] = False
-    settings: Dict[str, Any] = {
-        "model": model,
-        "model_reasoning_effort": config.reasoning_effort,
-        "forced_login_method": "chatgpt",
-        "approval_policy": config.approval_policy,
-        "sandbox_mode": config.sandbox_mode,
-        "web_search": "live" if config.web_search else "disabled",
-        "project_doc_max_bytes": 0,
-        "features": features,
-        "mcp_servers": {"core": _mcp_core_config(mcp_url)},
-    }
-    if config.sandbox_mode == "workspace-write":
-        settings["sandbox_workspace_write"] = {"network_access": config.network_access}
-    if catalog is not None:
-        settings["model_catalog_json"] = str(catalog)
+    settings["features"] = features
     return settings
 
 
