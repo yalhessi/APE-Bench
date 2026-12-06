@@ -1,0 +1,6 @@
+# GPT-6.2 Sol through a ChatGPT subscription login (run under the codex scaffold).
+name: codex_gpt_6_2_sol
+model_name: gpt-6.2-sol
+provider: openai
+route: subscription
+reasoning_effort: xhigh

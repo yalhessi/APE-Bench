@@ -1,0 +1,14 @@
+# Codex CLI in read-only contained mode using APE's MCP tools (subscription or relay route).
+name: codex_sub
+scaffold_type: codex
+contain_to_workspace: true
+sandbox_mode: read-only
+cli_version: 0.172.0
+limits:
+  max_turns: 80
+  per_case_token_cap: 1800000
+  per_case_cost_cap: 5.0
+runtime:
+  max_concurrency: 4
+  retry_attempts: 1
+  verifier_backend: server

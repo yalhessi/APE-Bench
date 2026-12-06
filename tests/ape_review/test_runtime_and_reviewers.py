@@ -485,7 +485,12 @@ def test_every_shipped_model_and_scaffold_pair_builds_a_contained_ape_config(mod
     from ape_review.config import load_model, load_scaffold
 
     m, s = load_model(model, CONFIGS), load_scaffold(scaffold, CONFIGS)
-    if m.route == "subscription" and s.scaffold_type != "claude_code":
+    incompatible_sub = m.route == "subscription" and (
+        s.scaffold_type == "ape_agent"
+        or (s.scaffold_type == "claude_code" and m.provider not in (None, "anthropic"))
+        or (s.scaffold_type == "codex" and m.provider not in (None, "openai"))
+    )
+    if incompatible_sub:
         with pytest.raises(ValueError, match="subscription route"):
             runtime.scaffold_config(m, s)
         return
@@ -494,6 +499,42 @@ def test_every_shipped_model_and_scaffold_pair_builds_a_contained_ape_config(mod
     if s.scaffold_type == "claude_code":
         assert config.setting_sources == [] and config.strict_mcp_config and "Bash" in config.disallowed_tools
         assert (config.claude_model is not None) == (m.route == "subscription")
+    elif s.scaffold_type == "codex":
+        assert config.sandbox_mode == "read-only" and not config.web_search and config.use_native_tools
+        assert {"shell_tool", "unified_exec"} <= set(config.disabled_features)
+        assert config.subscription_route == (m.route == "subscription")
+
+
+@pytest.mark.parametrize("use_workspace", [True, False])
+def test_codex_subscription_model_builds_clean_codex_steps(use_workspace, tmp_path, monkeypatch):
+    """GPT-6.2 Sol on the Codex ChatGPT subscription route, for both workspace and packet steps."""
+    from ape_review.config import load_model, load_scaffold
+
+    m, s = load_model("codex_gpt_6_2_sol", CONFIGS), load_scaffold("codex_sub", CONFIGS)
+    seen = {}
+
+    async def fake_run_subtasks(specs, *, config, **kwargs):
+        [spec] = specs
+        seen["config"] = config
+        result = (SimpleNamespace(output={"findings": []}, token_usage=None, verified_edits=[]) if use_workspace
+                  else SimpleNamespace(outputs={"result.json": {"content": '{"findings": []}'}}, token_usage=None))
+        outcome = SimpleNamespace(billed_cost=0.0, wall_seconds=1.0)
+        return {spec.spec_id: SimpleNamespace(succeeded=True, result=result, outcome=outcome, error=None)}, None
+
+    monkeypatch.setattr(runtime.subtasks, "run_subtasks", fake_run_subtasks)
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    ctx = LocalRuntime(cache_dir=tmp_path, generation_id="g", workspace_root=workspace,
+                       role_configs={"default": runtime.scaffold_config(m, s)})
+    run(ctx.agent("review", prompt="look", output_type=SoloSubmission, use_workspace=use_workspace))
+
+    config = seen["config"]
+    assert config.scaffold_type == "codex" and config.subscription_route
+    assert (config.codex_model, config.reasoning_effort, config.cli_version) == ("gpt-6.2-sol", "xhigh", "0.172.0")
+    assert config.llm_config.model_name is None and config.relayed_builtin_tools is None
+    assert config.sandbox_mode == "read-only" and config.use_native_tools and not config.web_search
+    assert {"shell_tool", "unified_exec", "memories", "plugins"} <= set(config.disabled_features)
+    assert ctx.trace[0].model == "gpt-6.2-sol" and ctx.trace[0].scaffold == "codex"
 
 
 @pytest.mark.parametrize("use_workspace", [True, False])

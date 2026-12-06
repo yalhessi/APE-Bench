@@ -631,16 +631,24 @@ def _mock_value(annotation: Any, label: str) -> Any:
 #: Built-ins a Claude Code review session never gets, whatever the scaffold's `tools` grant.
 CLAUDE_CODE_REFUSED = ("Bash", "BashOutput", "KillShell", "WebFetch", "WebSearch", "Task", "Write",
                        "Edit", "MultiEdit", "NotebookEdit")
+#: Codex features always disabled in a contained review session so every file/Lean/submit action
+#: goes through APE's `mcp__core` server (`use_native_tools=True`).
+CODEX_DISABLED_FEATURES = (
+    "shell_tool", "unified_exec", "browser_use", "computer_use", "image_generation",
+    "apps", "plugins", "multi_agent", "memories", "hooks", "view_image", "skill_search",
+    "sleep_tool",
+)
 #: The one write a packet step needs: its answer file in its own scratch folder. Containment
 #: (`ape.scaffolds.claude_code.containment`) keeps any write inside `scratch/`.
 PACKET_WRITE_TOOL = "Write"
 
 
 def step_model_name(config) -> str | None:
-    """The model a step ran: the pinned Claude model on the subscription route (where
+    """The model a step ran: the pinned CLI model on a subscription route (where
     `llm_config.model_name` is None), else the model the relay or agent loop serves."""
 
     return (getattr(config, "claude_model", None)
+            or getattr(config, "codex_model", None)
             or getattr(getattr(config, "llm_config", None), "model_name", None))
 
 
@@ -657,27 +665,41 @@ def step_scaffold_config(config, *, use_workspace: bool):
         "disallowed_tools": [t for t in config.disallowed_tools if t != PACKET_WRITE_TOOL]})
 
 
+def _check_subscription_compatibility(model: ModelConfig, scaffold: ScaffoldConfig) -> None:
+    if scaffold.scaffold_type == "claude_code":
+        if model.provider not in (None, "anthropic"):
+            raise ValueError(f"{model.name} (provider={model.provider!r}) cannot use the claude_code "
+                             f"subscription route ({scaffold.name!r})")
+    elif scaffold.scaffold_type == "codex":
+        if model.provider not in (None, "openai"):
+            raise ValueError(f"{model.name} (provider={model.provider!r}) cannot use the codex "
+                             f"subscription route ({scaffold.name!r})")
+    else:
+        raise ValueError(f"{model.name} runs on the subscription route, which needs a claude_code "
+                         f"or codex scaffold, not {scaffold.name!r} ({scaffold.scaffold_type})")
+
+
 def scaffold_config(model: ModelConfig, scaffold: ScaffoldConfig):
     """The `ape` scaffold config one role runs under, from its flat model and scaffold configs.
 
     Every review session is contained: no on-disk settings or MCP connectors, no shell or web, and
-    the plain batch preamble. A subscription-route model runs only under `claude_code`.
+    the plain batch preamble. A subscription-route model runs under `claude_code` (Anthropic) or
+    `codex` (OpenAI).
     """
 
     from ape.scaffolds import get_scaffold_class
 
     subscription = model.route == "subscription"
-    if subscription and scaffold.scaffold_type != "claude_code":
-        raise ValueError(f"{model.name} runs on the subscription route, which needs a claude_code "
-                         f"scaffold, not {scaffold.name!r} ({scaffold.scaffold_type})")
+    if subscription:
+        _check_subscription_compatibility(model, scaffold)
     llm: dict[str, Any] = {"model_name": None if subscription else model.model_name}
     if not subscription:
         llm.update({key: value for key, value in (("reasoning_effort", model.reasoning_effort),
                                                   ("temperature", model.temperature),
                                                   ("max_tokens", model.max_tokens)) if value is not None})
-    if model.openai_api == "responses":
-        llm.update(openai_api="responses", openai_responses_reasoning_carryover=model.reasoning_carryover,
-                   openai_responses_reasoning_summary="auto" if model.reasoning_summary else None)
+        if model.openai_api == "responses":
+            llm.update(openai_api="responses", openai_responses_reasoning_carryover=model.reasoning_carryover,
+                       openai_responses_reasoning_summary="auto" if model.reasoning_summary else None)
     fields: dict[str, Any] = {
         "llm_config": llm, "batch_preamble": "plain", "workspace_environment": False,
         "execution": {"max_turns": scaffold.limits.max_turns,
@@ -694,8 +716,19 @@ def scaffold_config(model: ModelConfig, scaffold: ScaffoldConfig):
         if subscription:
             # On the relay route effort stays unset (refused there): the backend's reasoning is llm_config's.
             fields.update(claude_model=model.model_name, effort=model.reasoning_effort)
-    elif scaffold.scaffold_type == "codex" and scaffold.sandbox_mode:
-        fields["sandbox_mode"] = scaffold.sandbox_mode
+    elif scaffold.scaffold_type == "codex":
+        fields.update(
+            sandbox_mode=scaffold.sandbox_mode or "read-only",
+            web_search=False,
+            network_access=False,
+            use_native_tools=True,
+            disabled_features=list(CODEX_DISABLED_FEATURES),
+            cli_version=scaffold.cli_version,
+        )
+        if subscription:
+            fields.update(codex_model=model.model_name, reasoning_effort=model.reasoning_effort)
+        else:
+            fields["relayed_builtin_tools"] = ["update_plan"]
     return get_scaffold_class(scaffold.scaffold_type).config_class.model_validate(fields)
 
 

@@ -54,7 +54,7 @@ REPO_CONFIGS = Path(__file__).resolve().parents[2] / "configs"
 )
 def test_every_example_config_loads_strictly_by_path_and_name(kind: str, loader: Callable) -> None:
     paths = sorted((REPO_CONFIGS / kind).glob("*.yaml"))
-    assert len(paths) == 3
+    assert len(paths) >= 4
     for path in paths:
         by_path = loader(path)
         assert by_path == loader(path.stem, configs_root=REPO_CONFIGS)
