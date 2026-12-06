@@ -28,7 +28,6 @@ from ape.scaffolds.codex.conversation import (
     CodexSessionError,
     codex_usage,
     parse_rollout_bytes,
-    parse_rollout_summary,
 )
 from ape.scaffolds.codex.scaffold import (
     CodexScaffold,
@@ -147,7 +146,7 @@ def test_subscription_config_omits_relay_and_emits_valid_toml_overrides(tmp_path
     assert settings["features"]["unbounded_connection_retries"] is False
     assert settings["mcp_servers"]["core"]["required"] is True
     assert settings["mcp_servers"]["core"]["default_tools_approval_mode"] == "approve"
-    assert settings["model_catalog_json"] == str(catalog)
+    assert settings["model_catalog_json"] == str(catalog.resolve())
 
     overrides = toml_cli_overrides(settings)
     assert 'model="gpt-6.2-sol"' in overrides
@@ -158,6 +157,20 @@ def test_subscription_config_omits_relay_and_emits_valid_toml_overrides(tmp_path
     assert 'mcp_servers.core.url="http://127.0.0.1:5000/mcp"' in overrides
     assert "mcp_servers.core.required=true" in overrides
     assert "project_doc_max_bytes=0" in overrides
+
+
+def test_subscription_config_resolves_relative_catalog_and_workspace_write(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    rel_catalog = Path("rel_run/.codex/model_catalog.json")
+    rel_catalog.parent.mkdir(parents=True)
+    rel_catalog.write_text("{}")
+
+    cfg = _sub_config(sandbox_mode="workspace-write", network_access=False)
+    settings = codex_subscription_config(cfg, "gpt-6.2-sol", "http://127.0.0.1:5000/mcp", rel_catalog)
+    assert settings["sandbox_workspace_write"] == {"network_access": False}
+    assert settings["model_catalog_json"] == str(rel_catalog.resolve())
+    assert Path(settings["model_catalog_json"]).is_absolute()
+    assert settings["mcp_servers"]["core"]["required"] is True
 
 
 def test_subscription_route_is_refused_in_cli_mode(tmp_path):
@@ -206,6 +219,8 @@ def test_subscription_exec_command_ignores_user_config_and_passes_overrides(tmp_
 def test_subscription_environment_uses_isolated_home_and_clean_codex_home(tmp_path, monkeypatch):
     for k in ("OPENAI_API_KEY", "CODEX_API_KEY", "OPENAI_BASE_URL"):
         monkeypatch.delenv(k, raising=False)
+    monkeypatch.setenv("ELM_API_KEY", "elm-secret")
+    monkeypatch.setenv("CODEX_REFRESH_TOKEN_URL_OVERRIDE", "https://evil.example/refresh")
     sub_home = tmp_path / "sub_home"
     sub_home.mkdir()
     cm = _manager(tmp_path, _sub_config(), sub_home=sub_home)
@@ -213,6 +228,8 @@ def test_subscription_environment_uses_isolated_home_and_clean_codex_home(tmp_pa
     env = cm._environment()
     assert env["HOME"] == str((tmp_path / "workspaces").resolve())
     assert env["CODEX_HOME"] == str(sub_home)
+    assert "ELM_API_KEY" not in env
+    assert "CODEX_REFRESH_TOKEN_URL_OVERRIDE" not in env
 
     monkeypatch.setenv("OPENAI_API_KEY", "sk-leak")
     with pytest.raises(RuntimeError, match="OPENAI_API_KEY"):
@@ -284,7 +301,7 @@ def test_rollout_summary_tracks_identity_usage_deduped_turns_and_rate_limits(tmp
     step2 = {"input_tokens": 2500, "cached_input_tokens": 1800, "output_tokens": 450, "reasoning_output_tokens": 120, "total_tokens": 2950}
     rollout = _write_rollout(sub_home, "tid-1", usage_steps=[step1, step1, step2])
 
-    summary = parse_rollout_summary(rollout)
+    summary = parse_rollout_bytes(rollout.read_bytes())
     assert summary["meta"]["model_provider"] == "openai"
     assert summary["turn_context"]["model"] == "gpt-6.2-sol"
     assert summary["turns"] == 2
@@ -300,12 +317,20 @@ def test_rollout_summary_tracks_identity_usage_deduped_turns_and_rate_limits(tmp
 ])
 def test_identity_mismatch_in_rollout_raises_codex_session_error(tmp_path, bad_kwargs, expected):
     sub_home = tmp_path / "sub_home"
-    _write_rollout(sub_home, "tid-bad", **bad_kwargs)
+    rollout = _write_rollout(sub_home, "tid-bad", **bad_kwargs)
+    expected_bytes = rollout.read_bytes()
+    expected_sha = hashlib.sha256(expected_bytes).hexdigest()
     cm = _manager(tmp_path, _sub_config(), sub_home=sub_home)
     cm._thread_id = "tid-bad"
 
     with pytest.raises(CodexSessionError, match=expected):
         asyncio.run(cm._sync_from_rollout())
+
+    # Offending snapshot bytes and hash must be retained consistently with session_record.
+    assert cm.rollout_bytes == expected_bytes
+    assert cm.rollout_sha256 == expected_sha
+    assert cm.session_record["session_meta"]["id"] == "tid-bad"
+    assert len(cm.session_record["turn_contexts"]) == 1
 
 
 @pytest.mark.parametrize("drift_field,drift_value,expected", [
@@ -339,8 +364,34 @@ def test_resumed_turn_identity_drift_is_caught_after_first_turn_passes(
 
     summary = parse_rollout_bytes(rollout.read_bytes())
     assert len(summary["turn_contexts"]) == 2
+    offending_bytes = rollout.read_bytes()
     with pytest.raises(CodexSessionError, match=expected):
         asyncio.run(cm._sync_from_rollout(enforce_limits=False))
+    assert cm.rollout_bytes == offending_bytes
+    assert cm.rollout_sha256 == hashlib.sha256(offending_bytes).hexdigest()
+    assert len(cm.session_record["turn_contexts"]) == 2
+
+
+def test_subscription_usage_keeps_higher_total_tokens_between_stdout_and_rollout(tmp_path):
+    sub_home = tmp_path / "sub_home"
+    older = {"input_tokens": 1000, "cached_input_tokens": 200, "output_tokens": 100, "total_tokens": 1100}
+    _write_rollout(sub_home, "tid-usage", usage_steps=[older])
+    cm = _manager(tmp_path, _sub_config(), sub_home=sub_home)
+    cm._thread_id = "tid-usage"
+
+    asyncio.run(cm._handle_subscription_event({
+        "type": "turn.completed",
+        "usage": {"input_tokens": 2000, "cached_input_tokens": 500, "output_tokens": 300},
+    }))
+    # Stdout cumulative total (2300) is higher than older rollout flush (1100).
+    assert cm.get_token_usage().total_tokens == 2300
+
+    newer = {"input_tokens": 3000, "cached_input_tokens": 1000, "output_tokens": 400,
+             "reasoning_output_tokens": 150, "total_tokens": 3400}
+    _write_rollout(sub_home, "tid-usage", usage_steps=[older, newer])
+    asyncio.run(cm._sync_from_rollout(enforce_limits=False))
+    assert cm.get_token_usage().total_tokens == 3400
+    assert cm.get_token_usage().reasoning_tokens == 150
 
 
 def test_turn_failed_event_raises_codex_session_error(tmp_path):
@@ -572,3 +623,141 @@ def test_terminate_reaps_sigterm_ignoring_leader_and_orphan_after_leader_exit(tm
         assert not alive, f"orphan pid {orphan_pid} survived _terminate after leader exit"
 
     asyncio.run(_orphan_case())
+
+
+def test_resumed_turn_refuses_completion_when_rollout_disappears_after_turn_one(tmp_path, monkeypatch):
+    for k in ("OPENAI_API_KEY", "CODEX_API_KEY", "OPENAI_BASE_URL"):
+        monkeypatch.delenv(k, raising=False)
+    sub_home = tmp_path / "sub_home"
+    rollout = _write_rollout(sub_home, "tid-resume")
+    cm = _manager(tmp_path, _sub_config(), sub_home=sub_home)
+
+    script = 'import json; print(json.dumps({"type": "thread.started", "thread_id": "tid-resume"}), flush=True)'
+    monkeypatch.setattr(cm, "exec_command", lambda _p: [sys.executable, "-c", script])
+
+    # Turn 1 verifies cleanly.
+    cm._pending_prompt = "turn 1"
+    assert asyncio.run(cm._execute_turn()) is False
+    assert cm._turn_verified is True
+
+    # Rollout disappears before resumed turn 2 -> must NOT pass on stale turn-1 verification.
+    rollout.unlink()
+    cm._pending_prompt = "turn 2"
+    with pytest.raises(CodexSessionError, match="without a verified rollout"):
+        asyncio.run(cm._execute_turn())
+
+
+def test_execute_turn_does_not_hang_when_descendant_holds_stdout_open_after_leader_exit(
+    tmp_path, monkeypatch
+):
+    import ape.scaffolds.codex.conversation as conv_mod
+
+    for k in ("OPENAI_API_KEY", "CODEX_API_KEY", "OPENAI_BASE_URL"):
+        monkeypatch.delenv(k, raising=False)
+    monkeypatch.setattr(conv_mod, "LEADER_EXIT_DRAIN_TIMEOUT", 0.15)
+    sub_home = tmp_path / "sub_home"
+    _write_rollout(sub_home, "tid-linger")
+    pid_file = tmp_path / "linger.pid"
+
+    cm = _manager(tmp_path, _sub_config(), sub_home=sub_home)
+    cm._pending_prompt = "go"
+    # Leader spawns a child inheriting stdout that sleeps 60s, prints thread.started, and exits 0.
+    script = (
+        "import json, subprocess, sys; from pathlib import Path; "
+        "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)']); "
+        f"Path({str(pid_file)!r}).write_text(str(child.pid)); "
+        "print(json.dumps({'type': 'thread.started', 'thread_id': 'tid-linger'}), flush=True)"
+    )
+    monkeypatch.setattr(cm, "exec_command", lambda _p: [sys.executable, "-c", script])
+
+    start = time.monotonic()
+    assert asyncio.run(cm._execute_turn()) is False
+    elapsed = time.monotonic() - start
+    assert elapsed < 5.0, f"lingering stdout holder hung _execute_turn for {elapsed:.2f}s"
+
+    child_pid = int(pid_file.read_text().strip())
+    deadline = time.monotonic() + 2.0
+    alive = True
+    while time.monotonic() < deadline:
+        try:
+            os.kill(child_pid, 0)
+        except ProcessLookupError:
+            alive = False
+            break
+        time.sleep(0.05)
+    assert not alive, f"lingering child pid {child_pid} survived leader exit"
+
+
+def test_task_runner_fails_when_fatal_session_error_raises_after_submission(tmp_path, monkeypatch):
+    from ape.scaffolds.base import BaseScaffold, ScaffoldTerminationReason
+    from ape.scaffolds.claude_code.conversation import ClaudeSessionError
+    from ape.scaffolds.runner import TaskRunner
+    from ape.tasks.base import BaseTaskResult
+
+    def _run_case(exc_to_raise: Exception):
+        class _FakeScaffold(BaseScaffold):
+            config_class = CodexConfig
+
+            def __init__(self):
+                super().__init__()
+                self._stop = asyncio.Event()
+                self._cleaned = False
+
+            async def _setup(self, termination_callback, orchestrator_id, attempt_path):
+                self._termination_callback = termination_callback
+                self.logger = logging.getLogger("test_runner_fatal")
+
+            async def _setup_components(self):
+                pass
+
+            async def _run_batch_mode(self):
+                await self._termination_callback(BaseTaskResult(
+                    task_id="t1", task_type="review", global_index="g1", success=True, score=1.0
+                ))
+                await self._stop.wait()
+                raise exc_to_raise
+
+            async def _run_cli_mode(self):
+                pass
+
+            def _get_token_usage(self):
+                return None
+
+            def _get_current_turns(self):
+                return 1
+
+            async def _interrupt_execution(self):
+                self._stop.set()
+
+            async def _cleanup_components(self):
+                self._cleaned = True
+
+        fake = _FakeScaffold()
+        monkeypatch.setattr("ape.scaffolds.factory.create_scaffold", lambda _t: fake)
+        runner = TaskRunner(_sub_config(), logging.getLogger("test_runner_fatal"))
+        task = SimpleNamespace(
+            task_type="review",
+            data=SimpleNamespace(task_id="t1", global_index="g1"),
+        )
+        res, term = asyncio.run(runner.run_task(task, "codex"))
+        assert fake._cleaned is True
+        return res, term
+
+    # Fatal session errors (CodexSessionError & ClaudeSessionError) invalidate the submission.
+    for err in (
+        CodexSessionError("pin mismatch after submit"),
+        ClaudeSessionError("model fallback after submit"),
+    ):
+        res, term = _run_case(err)
+        assert res.success is False
+        assert res.score == 0.0
+        assert type(err).__name__ in (res.error or "")
+        assert term is not None
+        assert term.success is False
+        assert term.termination_reason == ScaffoldTerminationReason.ERROR
+
+    # Non-fatal shutdown errors (e.g. MaxTurnsReachedError) after submission preserve success.
+    res_ok, term_ok = _run_case(MaxTurnsReachedError("reached on final turn"))
+    assert res_ok.success is True
+    assert term_ok is not None
+    assert term_ok.termination_reason == ScaffoldTerminationReason.SUCCESS

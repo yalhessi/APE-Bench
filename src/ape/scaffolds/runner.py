@@ -208,8 +208,22 @@ class TaskRunner:
 
                 # Process completed task type
                 if completed_task == wait_tasks['termination']:
-                    # termination callback triggered - task successfully completed
-                    termination_info = await self._cleanup_scaffold(scaffold, scaffold_task)
+                    # termination callback triggered - task submitted; still verify teardown
+                    # did not surface a fatal session error (e.g. rollout/pin verification).
+                    termination_info, fatal_error = await self._cleanup_scaffold(scaffold, scaffold_task)
+                    if fatal_error is not None:
+                        self.logger.error(
+                            f"Task {task.data.task_id} failed after submission due to fatal session error: {fatal_error}"
+                        )
+                        return self._build_result(
+                            task=task,
+                            success=False,
+                            score=0.0,
+                            error=f"{type(fatal_error).__name__}: {fatal_error}",
+                            token_usage=termination_info.token_usage if termination_info else None,
+                            started_at=started_at
+                        ), termination_info
+
                     elapsed = (datetime.now() - started_at).total_seconds()
                     self.logger.info(
                         f"Task {task.data.task_id} completed via termination callback "
@@ -250,13 +264,14 @@ class TaskRunner:
 
                 elif completed_task == scaffold_task:
                     # Scaffold completed (non-SUCCESS) - simplified processing
-                    termination_info = await self._cleanup_scaffold(scaffold, scaffold_task)
+                    termination_info, fatal_error = await self._cleanup_scaffold(scaffold, scaffold_task)
 
                     # Directly return failure result and scaffold termination reason
                     result = self._build_result(
                         task=task,
                         success=False,
                         score=0.0,
+                        error=f"{type(fatal_error).__name__}: {fatal_error}" if fatal_error is not None else None,
                         token_usage=termination_info.token_usage if termination_info else None,
                         started_at=started_at
                     )
@@ -265,7 +280,7 @@ class TaskRunner:
 
         except asyncio.CancelledError:
             self.logger.info(f"Task {task.data.task_id} was cancelled")
-            termination_info = await self._cleanup_scaffold(scaffold, scaffold_task)
+            termination_info, _fatal_error = await self._cleanup_scaffold(scaffold, scaffold_task)
             # Keyboard interrupt: return INTERRUPTED reason, so that worker maintains RUNNING state to support resume
             actual_turns = termination_info.current_turns if termination_info else 0
             return self._build_result(
@@ -338,7 +353,14 @@ class TaskRunner:
         - SDK's disconnect is handled automatically by async with
         - cleanup only handles other resources (relay, MCP, etc.)
         """
+        from ape.scaffolds.base import (
+            FatalSessionError,
+            ScaffoldTerminationReason,
+            ScaffoldTerminationResult,
+        )
+
         termination_result = None
+        fatal_error: Optional[Exception] = None
 
         # 1. Call terminate to send interrupt signal (will call _interrupt_execution)
         try:
@@ -346,7 +368,6 @@ class TaskRunner:
             if termination_result.token_usage:
                 self.logger.debug(f"Scaffold token usage: {termination_result.token_usage}")
         except Exception as e:
-            from ape.scaffolds.base import ScaffoldTerminationResult, ScaffoldTerminationReason
             self.logger.warning(f"Scaffold termination error: {e}")
             termination_result = ScaffoldTerminationResult(
                 success=False,
@@ -355,31 +376,68 @@ class TaskRunner:
             )
 
         # 2. Wait for scaffold_task to exit naturally (should complete quickly after interruption)
-        if scaffold_task and not scaffold_task.done():
-            try:
-                # Wait up to 5 seconds for scaffold to exit naturally
-                # Interrupt signal has been sent, SDK message stream should stop blocking, async with will automatically disconnect
-                await asyncio.wait_for(scaffold_task, timeout=5.0)
-            except asyncio.TimeoutError:
-                scaffold_task.cancel()
+        if scaffold_task is not None:
+            if not scaffold_task.done():
                 try:
-                    await asyncio.wait_for(scaffold_task, timeout=2.0)
+                    # Wait up to 5 seconds for scaffold to exit naturally
+                    # Interrupt signal has been sent, SDK message stream should stop blocking, async with will automatically disconnect
+                    await asyncio.wait_for(scaffold_task, timeout=5.0)
+                except asyncio.TimeoutError:
+                    scaffold_task.cancel()
+                    try:
+                        await asyncio.wait_for(scaffold_task, timeout=2.0)
+                    except asyncio.CancelledError:
+                        pass
+                    except FatalSessionError as e:
+                        fatal_error = e
+                    except Exception:
+                        pass
                 except asyncio.CancelledError:
                     pass
-                except Exception as e:
+                except FatalSessionError as e:
+                    fatal_error = e
+                except Exception:
                     pass
-            except Exception as e:
+            elif not scaffold_task.cancelled():
+                exc = scaffold_task.exception()
+                if isinstance(exc, FatalSessionError):
+                    fatal_error = exc
+
+        if fatal_error is None:
+            recorded_fatal = getattr(scaffold, "_fatal_error", None)
+            if isinstance(recorded_fatal, FatalSessionError):
+                fatal_error = recorded_fatal
+
+        # Refresh usage/turns after scaffold_task settles (e.g. post-exit rollout sync).
+        if termination_result is not None:
+            try:
+                final_usage = scaffold._get_token_usage()
+                if final_usage is not None:
+                    termination_result.token_usage = final_usage
+                final_turns = scaffold._get_current_turns()
+                if final_turns is not None:
+                    termination_result.current_turns = final_turns
+            except Exception:
                 pass
+            if fatal_error is not None:
+                termination_result.success = False
+                termination_result.termination_reason = ScaffoldTerminationReason.ERROR
+        elif fatal_error is not None:
+            termination_result = ScaffoldTerminationResult(
+                success=False,
+                token_usage=None,
+                termination_reason=ScaffoldTerminationReason.ERROR,
+            )
 
         # 3. Call cleanup to clean up resources (SDK has disconnected, now clean up relay and other resources)
         try:
             await scaffold._cleanup()
         except asyncio.CancelledError:
-            self.logger.warning(f"Scaffold cleanup cancelled")
+            self.logger.warning("Scaffold cleanup cancelled")
         except Exception as e:
             self.logger.warning(f"Scaffold cleanup error: {e}")
 
-        return termination_result
+        return termination_result, fatal_error
 
 
 # ============================================================================

@@ -138,19 +138,26 @@ class ClaudeCodeScaffold(BaseScaffold):
         """
         from ape.scaffolds.prompts import build_system_prompt, with_task_system_prompt
 
+        use_relative = self.task.config.uses_relative_workspace_paths
         system_prompt = await build_system_prompt(
             scratch_workspace=self.task.scratch_workspace,
             target_workspace=self.task.target_workspace,
             reference_workspaces=self.task.reference_workspaces,
-            use_absolute_paths=True,
+            use_absolute_paths=not use_relative,
             batch_preamble=self.task.config.batch_preamble,
             workspace_environment=self.task.config.workspace_environment,
             logger=self.logger
         )
-        system_prompt += (
-            f"\n\nIMPORTANT: Your current working directory is `{cwd}`. "
-            f"Use absolute paths like `{cwd}/scratch/`, `{cwd}/target/`. Never use relative paths.\n"
-        )
+        if use_relative:
+            system_prompt += (
+                "\n\nIMPORTANT: Use workspace-relative paths like `scratch/`, `target/` "
+                "(not absolute filesystem paths) when calling file tools.\n"
+            )
+        else:
+            system_prompt += (
+                f"\n\nIMPORTANT: Your current working directory is `{cwd}`. "
+                f"Use absolute paths like `{cwd}/scratch/`, `{cwd}/target/`. Never use relative paths.\n"
+            )
         system_prompt = await with_task_system_prompt(system_prompt, self.task, self.logger)
         task_user_prompt = await self.task.create_user_prompt()
         return f"{system_prompt}\n\n{'=' * 80}\n\n{task_user_prompt}"

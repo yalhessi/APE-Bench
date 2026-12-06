@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, TYPE_CHECKING
 
 from ape.llm_clients.models import TokenUsage
+from ape.scaffolds.base import FatalSessionError
 from ape.scaffolds.utils.base_conversation import BaseConversationManager, limit_error
 from ape.scaffolds.utils.common import open_file_in_vscode
 
@@ -20,7 +21,7 @@ if TYPE_CHECKING:
     from .relay import ClaudeCodeRelaySession
 
 
-class ClaudeSessionError(Exception):
+class ClaudeSessionError(FatalSessionError):
     """The CLI reported what a review attempt can neither continue past nor be read through:
     a spent usage limit, a refused login, an API error it stopped retrying, a safety refusal,
     or a session serving something other than what the config pins.
