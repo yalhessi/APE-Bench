@@ -3,20 +3,19 @@ Codex Conversation Manager - drives `codex exec`, one process per turn.
 
 Each turn is `codex exec --json <prompt>`, or `codex exec resume <thread> --json <prompt>` after
 the first, run in the attempt's workspace with `HOME` and `CODEX_HOME` pointing into it. The CLI's
-model calls go to this attempt's relay through the `config.toml` the scaffold writes there. Its
-events are appended to `codex_events.jsonl` in the attempt directory. A submission sets the stop
-event, which ends the process.
-
-This replaces a CodexBridge HTTP service, a git submodule of a third-party repository pinned to a
-2025 commit, which was never checked out here; `codex exec` needs no Node service.
+model calls go to this attempt's relay through the `config.toml` the scaffold writes there (or to
+OpenAI on its own ChatGPT login on the subscription route). Its events are appended to
+`codex_events.jsonl` in the attempt directory. A submission sets the stop event, which ends the
+process.
 """
 
 import asyncio
+import hashlib
 import json
 import os
 import signal
 from pathlib import Path
-from typing import Any, Dict, List, Optional, TYPE_CHECKING
+from typing import Any, Dict, List, Mapping, Optional, TYPE_CHECKING
 
 from ape.llm_clients.models import TokenUsage
 from ape.scaffolds.utils.base_conversation import BaseConversationManager, limit_error
@@ -37,10 +36,21 @@ if TYPE_CHECKING:
 class CodexSessionError(Exception):
     """The Codex CLI reported a fatal session error on the subscription route: a spent usage limit,
     a refused login, a failed turn, a non-zero CLI exit, or a session serving a different model,
-    provider, or CLI version than configured.
+    provider, reasoning effort, or CLI version than configured.
 
     Raised so the attempt fails immediately instead of burning retry prompts on a stopped session.
     """
+
+
+def refuse_subscription_api_env(env: Optional[Mapping[str, str]] = None) -> None:
+    """Refuse inherited OpenAI API env vars so the subscription route never bills an API key."""
+    env_map = os.environ if env is None else env
+    routed = sorted(key for key in SUBSCRIPTION_REFUSED_ENV if env_map.get(key))
+    if routed:
+        raise RuntimeError(
+            f"Codex subscription route refuses inherited {routed}: the CLI would bill an "
+            "API key or reach another endpoint instead of the ChatGPT login. Unset them for the run."
+        )
 
 
 def codex_usage(raw: Dict[str, Any]) -> TokenUsage:
@@ -62,6 +72,22 @@ def codex_usage(raw: Dict[str, Any]) -> TokenUsage:
     )
 
 
+def _add_token_usage(a: TokenUsage, b: TokenUsage) -> TokenUsage:
+    """Accumulate two per-turn `TokenUsage` values into a running total."""
+    def _sum_opt(x: Optional[int], y: Optional[int]) -> Optional[int]:
+        if x is None and y is None:
+            return None
+        return (x or 0) + (y or 0)
+
+    return TokenUsage(
+        input_tokens=a.input_tokens + b.input_tokens,
+        output_tokens=a.output_tokens + b.output_tokens,
+        total_tokens=a.total_tokens + b.total_tokens,
+        reasoning_tokens=_sum_opt(a.reasoning_tokens, b.reasoning_tokens),
+        cache_read_input_tokens=_sum_opt(a.cache_read_input_tokens, b.cache_read_input_tokens),
+    )
+
+
 def find_rollout_file(codex_home: Path, thread_id: str) -> Optional[Path]:
     """Locate Codex's rollout JSONL for `thread_id` under `<codex_home>/sessions/`."""
     sessions_dir = Path(codex_home) / "sessions"
@@ -71,21 +97,24 @@ def find_rollout_file(codex_home: Path, thread_id: str) -> Optional[Path]:
     return matches[-1] if matches else None
 
 
-def parse_rollout_summary(rollout_path: Path) -> Dict[str, Any]:
-    """Extract session identity, cumulative usage, request count, and rate limits from a Codex rollout."""
+def _read_rollout_bytes(rollout_path: Path) -> Optional[bytes]:
+    try:
+        return rollout_path.read_bytes()
+    except OSError:
+        return None
+
+
+def parse_rollout_bytes(data: bytes) -> Dict[str, Any]:
+    """Extract session identity, all turn contexts, cumulative usage, request count, and rate limits
+    from a single rollout byte snapshot."""
     meta: Dict[str, Any] = {}
-    turn_context: Dict[str, Any] = {}
+    turn_contexts: List[Dict[str, Any]] = []
     last_usage_key: Optional[tuple] = None
     last_usage_raw: Optional[Dict[str, Any]] = None
     turns = 0
     rate_limits: List[Dict[str, Any]] = []
 
-    try:
-        lines = rollout_path.read_text(encoding="utf-8", errors="replace").splitlines()
-    except OSError:
-        return {"meta": meta, "turn_context": turn_context, "usage": None, "turns": 0, "rate_limits": []}
-
-    for line in lines:
+    for line in data.decode("utf-8", errors="replace").splitlines():
         if not line.strip():
             continue
         try:
@@ -100,12 +129,15 @@ def parse_rollout_summary(rollout_path: Path) -> Dict[str, Any]:
             meta = {k: payload.get(k) for k in ("id", "session_id", "cli_version", "model_provider", "cwd")}
         elif kind == "turn_context":
             collab = (payload.get("collaboration_mode") or {}).get("settings") or {}
-            turn_context = {
+            effort = collab.get("reasoning_effort")
+            if effort is None:
+                effort = payload.get("effort")
+            turn_contexts.append({
                 "model": payload.get("model"),
-                "reasoning_effort": collab.get("reasoning_effort"),
+                "reasoning_effort": effort,
                 "approval_policy": payload.get("approval_policy"),
                 "sandbox_policy": payload.get("sandbox_policy"),
-            }
+            })
         elif kind == "event_msg" and payload.get("type") == "token_count":
             info = payload.get("info")
             if isinstance(info, dict):
@@ -131,11 +163,27 @@ def parse_rollout_summary(rollout_path: Path) -> Dict[str, Any]:
 
     return {
         "meta": meta,
-        "turn_context": turn_context,
+        "turn_context": turn_contexts[-1] if turn_contexts else {},
+        "turn_contexts": turn_contexts,
         "usage": codex_usage(last_usage_raw) if last_usage_raw is not None else None,
         "turns": turns,
         "rate_limits": rate_limits,
     }
+
+
+def parse_rollout_summary(rollout_path: Path) -> Dict[str, Any]:
+    """Extract session identity, cumulative usage, request count, and rate limits from a Codex rollout."""
+    data = _read_rollout_bytes(rollout_path)
+    if data is None:
+        return {
+            "meta": {},
+            "turn_context": {},
+            "turn_contexts": [],
+            "usage": None,
+            "turns": 0,
+            "rate_limits": [],
+        }
+    return parse_rollout_bytes(data)
 
 
 class CodexConversationManager(BaseConversationManager):
@@ -146,19 +194,29 @@ class CodexConversationManager(BaseConversationManager):
         self._pending_prompt: Optional[str] = None
         self._thread_id: Optional[str] = None
         self._proc: Optional[asyncio.subprocess.Process] = None
+        self._proc_pgid: Optional[int] = None
         # Subscription-route state (populated by CodexScaffold when llm_config.model_name is None).
         self._cli_overrides: List[str] = []
         self._subscription_codex_home: Optional[Path] = None
         self._rollout_path: Optional[Path] = None
-        self._sub_usage: TokenUsage = TokenUsage()
-        self._sub_turns: int = 0
+        self._last_rollout_bytes: Optional[bytes] = None
+        self._last_rollout_sha256: Optional[str] = None
+        self._rollout_usage: Optional[TokenUsage] = None
+        self._rollout_turns: int = 0
+        self._stdout_usage: TokenUsage = TokenUsage()
+        self._stdout_turns: int = 0
         self._identity_verified: bool = False
+        self._identity_logged: bool = False
         self.session_record: Dict[str, Any] = {"errors": [], "rate_limits": []}
 
     @property
     def _is_subscription_route(self) -> bool:
         config = getattr(self, "config", None)
         return bool(config is not None and getattr(config, "subscription_route", False))
+
+    @property
+    def _subscription_accounting_active(self) -> bool:
+        return self._is_subscription_route and self._relay_session is None
 
     async def _create_relay_session(
         self,
@@ -191,6 +249,14 @@ class CodexConversationManager(BaseConversationManager):
     def rollout_path(self) -> Optional[Path]:
         return self._rollout_path
 
+    @property
+    def rollout_bytes(self) -> Optional[bytes]:
+        return self._last_rollout_bytes
+
+    @property
+    def rollout_sha256(self) -> Optional[str]:
+        return self._last_rollout_sha256
+
     def configure_subscription(self, codex_home: Path, cli_overrides: List[str]) -> None:
         """Bind the verified ChatGPT-login CODEX_HOME and explicit `-c` overrides."""
         self._subscription_codex_home = Path(codex_home)
@@ -213,12 +279,7 @@ class CodexConversationManager(BaseConversationManager):
     def _environment(self) -> dict:
         workspaces = self.task.workspaces_dir.resolve()
         if self._is_subscription_route:
-            routed = sorted(k for k in SUBSCRIPTION_REFUSED_ENV if os.environ.get(k))
-            if routed:
-                raise RuntimeError(
-                    f"Codex subscription route refuses inherited {routed}: the CLI would bill an "
-                    "API key or reach another endpoint instead of the ChatGPT login. Unset them."
-                )
+            refuse_subscription_api_env(os.environ)
             if self._subscription_codex_home is None:
                 raise RuntimeError("Codex subscription CODEX_HOME was not configured")
             env = {k: v for k, v in os.environ.items() if k not in SUBSCRIPTION_REFUSED_ENV}
@@ -230,78 +291,110 @@ class CodexConversationManager(BaseConversationManager):
         env.update(HOME=str(workspaces), CODEX_HOME=str(workspaces / ".codex"))
         return env
 
+    def _subscription_usage(self) -> TokenUsage:
+        return self._rollout_usage if self._rollout_usage is not None else self._stdout_usage
+
+    def _subscription_turns(self) -> int:
+        return max(self._rollout_turns, self._stdout_turns)
+
     def get_token_usage(self) -> TokenUsage:
-        if self._relay_session or not self._is_subscription_route:
+        if not self._subscription_accounting_active:
             return super().get_token_usage()
-        return self._sub_usage
+        return self._subscription_usage()
 
     def get_current_turns(self) -> int:
-        if self._relay_session or not self._is_subscription_route:
+        if not self._subscription_accounting_active:
             return super().get_current_turns()
-        return self._sub_turns
+        return self._subscription_turns()
 
     def _check_subscription_identity(self, summary: Dict[str, Any]) -> None:
         meta = summary.get("meta") or {}
-        turn_ctx = summary.get("turn_context") or {}
+        turn_contexts = summary.get("turn_contexts") or (
+            [summary["turn_context"]] if summary.get("turn_context") else []
+        )
         if meta:
             self.session_record["session_meta"] = meta
-        if turn_ctx:
-            self.session_record["turn_context"] = turn_ctx
-        if self._identity_verified or not meta or not turn_ctx:
-            return
-        wrong = []
-        provider = meta.get("model_provider")
-        if provider != "openai":
-            wrong.append(f"model_provider is {provider!r}, expected 'openai'")
-        model = turn_ctx.get("model")
-        if model != self.config.codex_model:
-            wrong.append(f"model is {model!r}, expected {self.config.codex_model!r}")
-        if self.config.cli_version is not None and meta.get("cli_version") != self.config.cli_version:
-            wrong.append(
-                f"cli_version is {meta.get('cli_version')!r}, expected {self.config.cli_version!r}"
-            )
+        if turn_contexts:
+            self.session_record["turn_context"] = turn_contexts[-1]
+            self.session_record["turn_contexts"] = turn_contexts
+
+        wrong: List[str] = []
+        if meta:
+            provider = meta.get("model_provider")
+            if provider != "openai":
+                wrong.append(f"model_provider is {provider!r}, expected 'openai'")
+            if self.config.cli_version is not None and meta.get("cli_version") != self.config.cli_version:
+                wrong.append(
+                    f"cli_version is {meta.get('cli_version')!r}, expected {self.config.cli_version!r}"
+                )
+        for idx, ctx in enumerate(turn_contexts):
+            model = ctx.get("model")
+            if model != self.config.codex_model:
+                wrong.append(
+                    f"turn_context[{idx}].model is {model!r}, expected {self.config.codex_model!r}"
+                )
+            effort = ctx.get("reasoning_effort")
+            if effort != self.config.reasoning_effort:
+                wrong.append(
+                    f"turn_context[{idx}].reasoning_effort is {effort!r}, "
+                    f"expected {self.config.reasoning_effort!r}"
+                )
         if wrong:
+            self._identity_verified = False
             raise CodexSessionError(
                 "the Codex CLI session does not match the configured pin: " + "; ".join(wrong)
             )
-        self._identity_verified = True
-        self.logger.info(
-            "[CodexConversationManager] subscription session %s: %s (effort=%s) on CLI %s",
-            meta.get("id") or self._thread_id,
-            model,
-            turn_ctx.get("reasoning_effort"),
-            meta.get("cli_version"),
-        )
 
-    def _sync_from_rollout(self, *, enforce_limits: bool = True) -> None:
-        """Refresh subscription usage, turns, rate limits and identity from Codex's rollout JSONL."""
-        if not self._is_subscription_route or not self._thread_id or not self._subscription_codex_home:
-            return
-        if self._rollout_path is None:
-            self._rollout_path = find_rollout_file(self._subscription_codex_home, self._thread_id)
-        if self._rollout_path is None or not self._rollout_path.is_file():
-            return
-        summary = parse_rollout_summary(self._rollout_path)
-        self._check_subscription_identity(summary)
-        if summary["usage"] is not None:
-            self._sub_usage = summary["usage"]
-        if summary["turns"] > self._sub_turns:
-            self._sub_turns = summary["turns"]
-        if summary["rate_limits"]:
-            self.session_record["rate_limits"] = summary["rate_limits"]
-        if enforce_limits:
-            error = limit_error(
-                self._sub_usage,
-                self._sub_turns,
-                max_turns=self.config.execution.max_turns,
-                cost_limit=self.cost_limit,
-                token_limit=self.token_limit,
+        self._identity_verified = bool(meta and turn_contexts)
+        if self._identity_verified and not self._identity_logged:
+            self._identity_logged = True
+            self.logger.info(
+                "[CodexConversationManager] subscription session %s: %s (effort=%s) on CLI %s",
+                meta.get("id") or self._thread_id,
+                turn_contexts[-1].get("model"),
+                turn_contexts[-1].get("reasoning_effort"),
+                meta.get("cli_version"),
             )
-            if error is not None:
-                self.logger.warning(f"[CodexConversationManager] {error} - stopping")
-                raise error
 
-    def _handle_subscription_event(self, event: Dict[str, Any]) -> None:
+    def _enforce_subscription_limits(self) -> None:
+        error = limit_error(
+            self._subscription_usage(),
+            self._subscription_turns(),
+            max_turns=self.config.execution.max_turns,
+            cost_limit=self.cost_limit,
+            token_limit=self.token_limit,
+        )
+        if error is not None:
+            self.logger.warning(f"[CodexConversationManager] {error} - stopping")
+            raise error
+
+    async def _sync_from_rollout(self, *, enforce_limits: bool = True) -> None:
+        """Refresh subscription usage, turns, rate limits and identity from one rollout byte snapshot."""
+        if not self._is_subscription_route:
+            return
+        if self._thread_id and self._subscription_codex_home:
+            if self._rollout_path is None:
+                self._rollout_path = await asyncio.to_thread(
+                    find_rollout_file, self._subscription_codex_home, self._thread_id
+                )
+            if self._rollout_path is not None:
+                data = await asyncio.to_thread(_read_rollout_bytes, self._rollout_path)
+                if data is not None:
+                    digest = hashlib.sha256(data).hexdigest()
+                    summary = parse_rollout_bytes(data)
+                    self._check_subscription_identity(summary)
+                    self._last_rollout_bytes = data
+                    self._last_rollout_sha256 = digest
+                    if summary["usage"] is not None:
+                        self._rollout_usage = summary["usage"]
+                    if summary["turns"] > self._rollout_turns:
+                        self._rollout_turns = summary["turns"]
+                    if summary["rate_limits"]:
+                        self.session_record["rate_limits"] = summary["rate_limits"]
+        if enforce_limits:
+            self._enforce_subscription_limits()
+
+    async def _handle_subscription_event(self, event: Dict[str, Any]) -> None:
         """Process one JSONL event from `codex exec --json` on the subscription route."""
         kind = event.get("type")
         if kind == "error":
@@ -314,12 +407,12 @@ class CodexConversationManager(BaseConversationManager):
             raise CodexSessionError(f"Codex subscription turn failed: {msg[:400]}")
         elif kind == "turn.completed":
             usage_raw = event.get("usage")
-            if isinstance(usage_raw, dict) and self._sub_turns == 0:
-                self._sub_usage = codex_usage(usage_raw)
-                self._sub_turns = 1
-            self._sync_from_rollout(enforce_limits=True)
+            if isinstance(usage_raw, dict):
+                self._stdout_usage = _add_token_usage(self._stdout_usage, codex_usage(usage_raw))
+                self._stdout_turns += 1
+            await self._sync_from_rollout(enforce_limits=True)
         elif kind == "item.completed":
-            self._sync_from_rollout(enforce_limits=True)
+            await self._sync_from_rollout(enforce_limits=True)
 
     async def run_conversation(self, initial_prompt: str) -> bool:
         self._pending_prompt = initial_prompt
@@ -335,12 +428,14 @@ class CodexConversationManager(BaseConversationManager):
         stderr_path = self.task.attempt_path / self.config.logs_dir_name / "codex_stderr.log"
         stderr_path.parent.mkdir(parents=True, exist_ok=True)
         fatal_error: Optional[Exception] = None
+        returncode: Optional[int] = None
         with open(stderr_path, "ab") as stderr:
             self._proc = await asyncio.create_subprocess_exec(
                 *self.exec_command(prompt), cwd=str(self.task.workspaces_dir.resolve()),
                 env=self._environment(), stdin=asyncio.subprocess.DEVNULL,
                 stdout=asyncio.subprocess.PIPE, stderr=stderr, limit=EVENT_LINE_LIMIT,
                 start_new_session=True)
+            self._proc_pgid = self._proc.pid
             stop_watch = asyncio.create_task(self._stop_when_submitted())
             try:
                 with open(events_path, "a", encoding="utf-8") as events:
@@ -358,7 +453,7 @@ class CodexConversationManager(BaseConversationManager):
                             self.logger.info(f"[CodexConversationManager] thread {self._thread_id}")
                         if self._is_subscription_route:
                             try:
-                                self._handle_subscription_event(event)
+                                await self._handle_subscription_event(event)
                             except Exception as exc:
                                 fatal_error = exc
                                 await self._terminate()
@@ -366,25 +461,43 @@ class CodexConversationManager(BaseConversationManager):
                 await self._proc.wait()
             finally:
                 stop_watch.cancel()
-        returncode = self._proc.returncode
+                try:
+                    await stop_watch
+                except (asyncio.CancelledError, Exception):
+                    pass
+                await self._terminate()
+                returncode = self._proc.returncode if self._proc is not None else None
+                self._proc = None
+                self._proc_pgid = None
+
         self.logger.info(f"[CodexConversationManager] turn ended, exit {returncode}")
-        self._proc = None
         if self._is_subscription_route:
             try:
-                self._sync_from_rollout(enforce_limits=False)
+                await self._sync_from_rollout(enforce_limits=not self._stop_event.is_set())
             except Exception as exc:
                 if fatal_error is None:
                     fatal_error = exc
         if fatal_error is not None:
             raise fatal_error
-        if self._stop_event.is_set():
-            return True
-        if self._is_subscription_route and returncode not in (0, None):
-            detail = (self.session_record["errors"][-1] if self.session_record["errors"]
-                      else _stderr_tail(stderr_path))
+        if self._is_subscription_route and not self._stop_event.is_set() and returncode not in (0, None):
+            detail = (
+                self.session_record["errors"][-1]
+                if self.session_record["errors"]
+                else await asyncio.to_thread(_stderr_tail, stderr_path)
+            )
             raise CodexSessionError(
                 f"Codex subscription turn exited with code {returncode}: {detail[:400]}"
             )
+        if self._is_subscription_route and (
+            self._last_rollout_bytes is None or not self._identity_verified
+        ):
+            raise CodexSessionError(
+                "Codex subscription turn finished without a verified rollout "
+                f"(thread_id={self._thread_id!r}, rollout={self._rollout_path}, "
+                f"identity_verified={self._identity_verified})"
+            )
+        if self._stop_event.is_set():
+            return True
         return False
 
     async def _stop_when_submitted(self) -> None:
@@ -392,25 +505,77 @@ class CodexConversationManager(BaseConversationManager):
         await self._stop_event.wait()
         await self._terminate()
 
-    async def _terminate(self) -> None:
+    async def _terminate(self, *, timeout: float = 10.0) -> None:
         proc = self._proc
-        if proc is None or proc.returncode is not None:
+        pgid = self._proc_pgid
+        if proc is None and pgid is None:
             return
-        try:
-            os.killpg(proc.pid, signal.SIGTERM)
-        except ProcessLookupError:
-            return
-        except OSError:
-            proc.terminate()
-        try:
-            await asyncio.wait_for(proc.wait(), timeout=10)
-        except asyncio.TimeoutError:
+
+        group_alive = False
+        if pgid is not None:
             try:
-                os.killpg(proc.pid, signal.SIGKILL)
+                os.killpg(pgid, signal.SIGTERM)
+                group_alive = True
             except ProcessLookupError:
-                return
+                group_alive = False
             except OSError:
-                proc.kill()
+                if proc is not None and proc.returncode is None:
+                    proc.terminate()
+                    group_alive = True
+        elif proc is not None and proc.returncode is None:
+            try:
+                proc.terminate()
+                group_alive = True
+            except ProcessLookupError:
+                group_alive = False
+
+        if proc is not None and proc.returncode is None:
+            try:
+                await asyncio.wait_for(proc.wait(), timeout=timeout)
+            except asyncio.TimeoutError:
+                if pgid is not None:
+                    try:
+                        os.killpg(pgid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                    except OSError:
+                        try:
+                            proc.kill()
+                        except ProcessLookupError:
+                            pass
+                else:
+                    try:
+                        proc.kill()
+                    except ProcessLookupError:
+                        pass
+                await proc.wait()
+        elif group_alive and pgid is not None:
+            deadline = asyncio.get_running_loop().time() + min(timeout, 2.0)
+            while True:
+                try:
+                    os.killpg(pgid, 0)
+                except (ProcessLookupError, OSError):
+                    break
+                if asyncio.get_running_loop().time() >= deadline:
+                    try:
+                        os.killpg(pgid, signal.SIGKILL)
+                    except (ProcessLookupError, OSError):
+                        pass
+                    break
+                await asyncio.sleep(0.05)
+
+        if pgid is not None and group_alive:
+            try:
+                os.killpg(pgid, 0)
+            except (ProcessLookupError, OSError):
+                pass
+            else:
+                try:
+                    os.killpg(pgid, signal.SIGKILL)
+                except (ProcessLookupError, OSError):
+                    pass
+        if proc is not None and proc.returncode is None:
+            await proc.wait()
 
     async def _send_retry_prompt(self, prompt: str) -> None:
         self._pending_prompt = prompt

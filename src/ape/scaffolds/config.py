@@ -179,3 +179,12 @@ class BaseScaffoldConfig(BaseModel):
 
     # VS Code integration
     open_in_vscode: bool = False
+
+    @property
+    def uses_relative_workspace_paths(self) -> bool:
+        """Whether this scaffold's file tools take workspace-relative paths (`scratch/`, `target/`).
+
+        APE's native MCP file tools refuse absolute paths and resolve relative to `workspaces/`.
+        Both `ape_agent` and any external scaffold configured with `use_native_tools=True` use them.
+        """
+        return self.scaffold_type == "ape_agent" or bool(getattr(self, "use_native_tools", False))

@@ -149,13 +149,13 @@ class PacketSessionTask(BaseTask):
     def folder_reference(self) -> str:
         """The folder as the session's file tools name it, which is what `{dir}` becomes.
 
-        APE's own file tools (the `ape_agent` scaffold) refuse an absolute path and resolve a path
-        against the attempt's workspaces folder, so there it is `scratch/packet`. Every other route
-        brings its own tools, which take the absolute path (Claude Code's are contained to the
-        workspace). Before this, an `ape_agent` session was told an absolute folder that every one
-        of its tools refused."""
+        APE's own file tools (`ape_agent`, or any scaffold with `use_native_tools=True`) refuse an
+        absolute path and resolve a path against the attempt's workspaces folder, so there it is
+        `scratch/packet`. Every other route brings its own tools, which take the absolute path
+        (Claude Code's are contained to the workspace). Before this, sessions using APE's file tools
+        were told an absolute folder that every one of their tools refused."""
 
-        if self.config.scaffold_type == "ape_agent":
+        if self.config.uses_relative_workspace_paths:
             return self.packet_dir.relative_to(self.workspaces_dir).as_posix()
         return str(self.packet_dir.resolve())
 

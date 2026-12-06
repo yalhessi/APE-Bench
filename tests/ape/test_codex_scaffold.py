@@ -35,6 +35,7 @@ def test_the_attempt_config_routes_through_the_relay_and_pre_approves_ape_tools(
         "name": "relay", "base_url": "http://localhost:4000", "wire_api": "responses"}
     core = settings["mcp_servers"]["core"]
     assert core["url"] == "http://localhost:5000/mcp"
+    assert core["required"] is True
     assert core["default_tools_approval_mode"] == "approve", "exec mode cancels unapproved calls"
     assert settings["features"] == {"shell_tool": False, "unified_exec": False}
     assert settings["sandbox_mode"] == "read-only" and settings["web_search"] == "disabled"
@@ -151,3 +152,138 @@ def test_a_tool_result_longer_than_asyncios_default_line_is_read(tmp_path):
 
     (line,) = asyncio.run(read_one_long_line())
     assert len(json.loads(line)["pad"]) == 300000
+
+
+def test_uses_relative_workspace_paths_tracks_native_tools():
+    from ape.scaffolds.claude_code.config import ClaudeCodeConfig
+    from ape.scaffolds.config import BaseScaffoldConfig
+
+    assert BaseScaffoldConfig(scaffold_type="ape_agent").uses_relative_workspace_paths is True
+    assert _config(use_native_tools=True).uses_relative_workspace_paths is True
+    assert _config(use_native_tools=False).uses_relative_workspace_paths is False
+    assert ClaudeCodeConfig(use_native_tools=True).uses_relative_workspace_paths is True
+    assert ClaudeCodeConfig(use_native_tools=False).uses_relative_workspace_paths is False
+
+
+def test_codex_initial_prompt_matches_workspace_path_convention(tmp_path):
+    import asyncio
+    import logging
+
+    from ape.scaffolds.codex.scaffold import CodexScaffold
+    from ape.tasks.models import WorkspaceInfo
+
+    scratch_dir = tmp_path / "workspaces" / "scratch"
+    target_dir = tmp_path / "workspaces" / "target"
+    scratch_dir.mkdir(parents=True)
+    target_dir.mkdir(parents=True)
+
+    async def _user_prompt():
+        return "Do the review."
+
+    def _build(use_native_tools: bool) -> str:
+        scaffold = CodexScaffold()
+        scaffold.logger = logging.getLogger("test_codex_scaffold")
+        scaffold.task = SimpleNamespace(
+            config=_config(use_native_tools=use_native_tools, disabled_features=["shell_tool"]),
+            scratch_workspace=WorkspaceInfo(name="scratch", path=scratch_dir),
+            target_workspace=WorkspaceInfo(name="target", path=target_dir),
+            reference_workspaces=[],
+            create_user_prompt=_user_prompt,
+        )
+        return asyncio.run(scaffold._initial_prompt(str(tmp_path / "workspaces")))
+
+    rel_prompt = _build(use_native_tools=True)
+    assert "Use relative paths in file operations:" in rel_prompt
+    assert "`scratch/`" in rel_prompt and "`target/`" in rel_prompt
+    assert "Never use relative paths" not in rel_prompt
+
+    abs_prompt = _build(use_native_tools=False)
+    assert "Use absolute paths in file operations:" in abs_prompt
+    assert "Never use relative paths." in abs_prompt
+
+
+def test_packet_session_folder_reference_uses_relative_paths_for_native_tools(tmp_path):
+    from ape.tasks.packet_session import OutputSpec, PacketFile, PacketSessionData, PacketSessionTask
+
+    ws_dir = tmp_path / "workspaces"
+    scratch_dir = ws_dir / "scratch"
+    (scratch_dir / "packet").mkdir(parents=True)
+    data = PacketSessionData(
+        task_id="t1",
+        brief="Inspect {dir}",
+        files=[PacketFile(path="in.txt", content="hi")],
+        outputs=[OutputSpec(name="out.txt")],
+    )
+
+    def _folder_ref(config) -> str:
+        task = object.__new__(PacketSessionTask)
+        task.data = data
+        task.config = config
+        task.workspaces_dir = ws_dir
+        task.scratch_workspace = SimpleNamespace(path=scratch_dir)
+        return task.folder_reference
+
+    assert _folder_ref(_config(use_native_tools=True)) == "scratch/packet"
+    assert _folder_ref(_config(use_native_tools=False)) == str((scratch_dir / "packet").resolve())
+
+
+def test_cli_overlay_environment_never_copies_codex_credentials_or_sessions(tmp_path, monkeypatch):
+    import logging
+
+    from ape.scaffolds.codex.scaffold import CodexScaffold
+    from ape.scaffolds.skills import MaterializedSkill, MaterializedSkillSet
+
+    user_codex = tmp_path / "user_codex"
+    (user_codex / "sessions" / "2026").mkdir(parents=True)
+    (user_codex / "auth.json").write_text('{"token": "secret"}')
+    (user_codex / "auth_cache.json").write_text('{"token": "secret2"}')
+    (user_codex / "state.sqlite").write_bytes(b"sqlite")
+    (user_codex / "state.sqlite-wal").write_bytes(b"wal")
+    (user_codex / "sessions" / "2026" / "rollout.jsonl").write_text("{}\n")
+    (user_codex / "custom.toml").write_text("ok = true\n")
+
+    attempt = tmp_path / "attempt"
+    ws = attempt / "workspaces"
+    (ws / ".codex").mkdir(parents=True)
+    (ws / ".codex" / "config.toml").write_text('model = "gpt-5.2"\n')
+
+    skill_dir = tmp_path / "skills" / "demo"
+    skill_dir.mkdir(parents=True)
+    (skill_dir / "SKILL.md").write_text("# Demo\n")
+    bundle = MaterializedSkillSet(
+        attempt_path=attempt,
+        manifest_path=attempt / "skills_manifest.json",
+        store_root=tmp_path / "skills",
+        skills=(
+            MaterializedSkill(
+                skill_id="demo",
+                name="demo",
+                description="demo",
+                source_kind="extra_root",
+                source_path=skill_dir,
+                discovery_root=tmp_path / "skills",
+                materialized_path=skill_dir,
+            ),
+        ),
+    )
+
+    monkeypatch.setenv("CODEX_HOME", str(user_codex))
+    scaffold = CodexScaffold()
+    scaffold.logger = logging.getLogger("test_codex_scaffold")
+    scaffold.managed_skills = bundle
+    scaffold.task = SimpleNamespace(
+        task_type="codex_cli",
+        attempt_path=attempt,
+        workspaces_dir=ws,
+    )
+
+    env = scaffold._build_cli_environment()
+    assert env is not None
+    overlay_codex = Path(env["CODEX_HOME"])
+    assert (overlay_codex / "config.toml").is_file()
+    assert (overlay_codex / "custom.toml").is_file()
+    assert not (overlay_codex / "auth.json").exists()
+    assert not (overlay_codex / "auth_cache.json").exists()
+    assert not (overlay_codex / "state.sqlite").exists()
+    assert not (overlay_codex / "state.sqlite-wal").exists()
+    assert not (overlay_codex / "sessions").exists()
